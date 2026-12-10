@@ -1,0 +1,305 @@
+{
+  "name": "keera-vscode",
+  "displayName": "Keera",
+  "description": "VS Code client for Keera — orchestrate AI coding agents, attach live PTY terminals, answer Inbox prompts, and manage tasks and worktrees.",
+  "version": "0.1.0",
+  "publisher": "keera",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "scripts": {
+    "vscode:prepublish": "npm run build",
+    "build": "node esbuild.mjs",
+    "watch": "node esbuild.mjs --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "esbuild tests/keera.test.ts --bundle --platform=node --format=cjs --outfile=dist-tests/keera.test.js && node --test dist-tests/keera.test.js",
+    "package": "npx --yes @vscode/vsce package --no-dependencies --allow-missing-repository"
+  },
+  "contributes": {
+    "configuration": {
+      "title": "Keera",
+      "properties": {
+        "keera.serverUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:4545",
+          "description": "Base URL of the local Keera server (for example http://127.0.0.1:4545)."
+        },
+        "keera.pollIntervalMs": {
+          "type": "number",
+          "default": 5000,
+          "minimum": 2000,
+          "maximum": 60000,
+          "description": "How often to poll Keera for agent status and inbox updates (in milliseconds)."
+        }
+      }
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "keera",
+          "title": "Keera",
+          "icon": "resources/keera.svg"
+        }
+      ]
+    },
+    "views": {
+      "keera": [
+        {
+          "id": "keera.agentsView",
+          "name": "Projects & Agents"
+        },
+        {
+          "id": "keera.inboxView",
+          "name": "Inbox"
+        },
+        {
+          "id": "keera.tasksView",
+          "name": "Tasks"
+        },
+        {
+          "id": "keera.worktreesView",
+          "name": "Worktrees"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "keera.refresh",
+        "title": "Refresh",
+        "category": "Keera",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "keera.searchProjects",
+        "title": "Search Projects",
+        "category": "Keera",
+        "icon": "$(search)"
+      },
+      {
+        "command": "keera.clearProjectSearch",
+        "title": "Clear Project Search",
+        "category": "Keera",
+        "icon": "$(clear-all)"
+      },
+      {
+        "command": "keera.hideProject",
+        "title": "Hide Project",
+        "category": "Keera",
+        "icon": "$(eye-closed)"
+      },
+      {
+        "command": "keera.unhideProject",
+        "title": "Unhide Project",
+        "category": "Keera",
+        "icon": "$(eye)"
+      },
+      {
+        "command": "keera.selectProject",
+        "title": "Select Active Project",
+        "category": "Keera",
+        "icon": "$(folder-opened)"
+      },
+      {
+        "command": "keera.openAgentTerminal",
+        "title": "Open Agent Terminal",
+        "category": "Keera",
+        "icon": "$(terminal)"
+      },
+      {
+        "command": "keera.openAgentFolder",
+        "title": "Open Agent Folder in New Window",
+        "category": "Keera",
+        "icon": "$(folder-opened)"
+      },
+      {
+        "command": "keera.restartAgentCli",
+        "title": "Restart Agent CLI",
+        "category": "Keera",
+        "icon": "$(debug-restart)"
+      },
+      {
+        "command": "keera.openEngineeringManager",
+        "title": "Open Engineering Manager Terminal",
+        "category": "Keera",
+        "icon": "$(organization)"
+      },
+      {
+        "command": "keera.spawnAgent",
+        "title": "Spawn Agent",
+        "category": "Keera",
+        "icon": "$(add)"
+      },
+      {
+        "command": "keera.deleteAgent",
+        "title": "Delete Agent",
+        "category": "Keera",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "keera.answerQuestion",
+        "title": "Answer Inbox Item",
+        "category": "Keera",
+        "icon": "$(comment-discussion)"
+      },
+      {
+        "command": "keera.createTask",
+        "title": "Create Task",
+        "category": "Keera",
+        "icon": "$(add)"
+      },
+      {
+        "command": "keera.updateTaskStatus",
+        "title": "Update Task Status",
+        "category": "Keera",
+        "icon": "$(sync)"
+      },
+      {
+        "command": "keera.deleteTask",
+        "title": "Delete Task",
+        "category": "Keera",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "keera.openWorktree",
+        "title": "Open Worktree in New Window",
+        "category": "Keera",
+        "icon": "$(window)"
+      },
+      {
+        "command": "keera.openInBrowser",
+        "title": "Open Keera in Browser",
+        "category": "Keera",
+        "icon": "$(globe)"
+      },
+      {
+        "command": "keera.configureServer",
+        "title": "Configure Server URL",
+        "category": "Keera",
+        "icon": "$(gear)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "keera.searchProjects",
+          "when": "view == keera.agentsView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "keera.clearProjectSearch",
+          "when": "view == keera.agentsView && keera.projectSearchActive",
+          "group": "navigation@2"
+        },
+        {
+          "command": "keera.openEngineeringManager",
+          "when": "view == keera.agentsView",
+          "group": "navigation@3"
+        },
+        {
+          "command": "keera.openInBrowser",
+          "when": "view == keera.agentsView",
+          "group": "navigation@4"
+        },
+        {
+          "command": "keera.refresh",
+          "when": "view == keera.agentsView || view == keera.inboxView || view == keera.tasksView || view == keera.worktreesView",
+          "group": "navigation@5"
+        },
+        {
+          "command": "keera.selectProject",
+          "when": "view == keera.tasksView || view == keera.worktreesView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "keera.createTask",
+          "when": "view == keera.tasksView",
+          "group": "navigation@2"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "keera.spawnAgent",
+          "when": "view == keera.agentsView && (viewItem == keeraProject || viewItem == keeraHiddenProject)",
+          "group": "inline@1"
+        },
+        {
+          "command": "keera.selectProject",
+          "when": "view == keera.agentsView && (viewItem == keeraProject || viewItem == keeraHiddenProject)",
+          "group": "inline@2"
+        },
+        {
+          "command": "keera.hideProject",
+          "when": "view == keera.agentsView && viewItem == keeraProject",
+          "group": "1_manage"
+        },
+        {
+          "command": "keera.unhideProject",
+          "when": "view == keera.agentsView && viewItem == keeraHiddenProject",
+          "group": "inline@3"
+        },
+        {
+          "command": "keera.unhideProject",
+          "when": "view == keera.agentsView && viewItem == keeraHiddenProject",
+          "group": "1_manage"
+        },
+        {
+          "command": "keera.openAgentTerminal",
+          "when": "view == keera.agentsView && viewItem == keeraAgent",
+          "group": "inline@1"
+        },
+        {
+          "command": "keera.openAgentFolder",
+          "when": "view == keera.agentsView && viewItem == keeraAgent",
+          "group": "1_manage@1"
+        },
+        {
+          "command": "keera.restartAgentCli",
+          "when": "view == keera.agentsView && viewItem == keeraAgent",
+          "group": "inline@2"
+        },
+        {
+          "command": "keera.deleteAgent",
+          "when": "view == keera.agentsView && viewItem == keeraAgent",
+          "group": "1_manage@2"
+        },
+        {
+          "command": "keera.answerQuestion",
+          "when": "view == keera.inboxView && viewItem == keeraQuestion",
+          "group": "inline@1"
+        },
+        {
+          "command": "keera.updateTaskStatus",
+          "when": "view == keera.tasksView && viewItem == keeraTask",
+          "group": "inline@1"
+        },
+        {
+          "command": "keera.deleteTask",
+          "when": "view == keera.tasksView && viewItem == keeraTask",
+          "group": "1_manage"
+        },
+        {
+          "command": "keera.openWorktree",
+          "when": "view == keera.worktreesView && viewItem == keeraWorktree",
+          "group": "inline@1"
+        }
+      ]
+    }
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.85.0",
+    "@types/ws": "^8.5.13",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.0"
+  }
+}

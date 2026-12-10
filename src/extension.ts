@@ -1,0 +1,660 @@
+import * as fs from 'fs';
+import * as path from 'path';
+import * as vscode from 'vscode';
+import { AgentClickHandler, openAgentDirectory } from './agentFolder';
+import { getKeeraConfig, isLoopbackHost, validateServerUrl } from './config';
+import { KeeraClient } from './keeraClient';
+import { KeeraState } from './state';
+import { KeeraTerminalManager } from './terminalBridge';
+import { AgentType, TaskComplexity, TaskStatus } from './types';
+import { AgentNode, AgentsTreeProvider, ProjectNode } from './views/agentsView';
+import { InboxTreeProvider, QuestionNode } from './views/inboxView';
+import { TaskNode, TasksTreeProvider } from './views/tasksView';
+import { WorktreeNode, WorktreesTreeProvider } from './views/worktreesView';
+
+const AGENT_TYPE_OPTIONS: Array<{ label: string; value: AgentType; description: string }> = [
+  { label: 'Software Engineer', value: 'software_engineer', description: 'Coding, bug fixes, implementation' },
+  { label: 'Frontend Engineer', value: 'software_engineer_frontend', description: 'Frontend-only implementation' },
+  { label: 'PM', value: 'pm', description: 'Coordinate workstreams across agents' },
+  { label: 'Reviewer', value: 'reviewer', description: 'PR review and approval' },
+  { label: 'QA', value: 'qa', description: 'Testing and browser QA' },
+];
+
+const PROVIDER_OPTIONS = [
+  { label: 'claude', description: 'Claude Code' },
+  { label: 'codex', description: 'Codex CLI' },
+  { label: 'gemini', description: 'Gemini CLI' },
+];
+
+const COMPLEXITY_OPTIONS: Array<{ label: string; value: TaskComplexity; description: string }> = [
+  { label: 'medium', value: 'medium', description: 'Balanced default' },
+  { label: 'easy', value: 'easy', description: 'Fast / lightweight model' },
+  { label: 'hard', value: 'hard', description: 'Deep reasoning model' },
+];
+
+const TASK_STATUS_OPTIONS: TaskStatus[] = [
+  'pending',
+  'in_progress',
+  'blocked',
+  'in_review',
+  'approved',
+  'changes_requested',
+  'done',
+  'cancelled',
+];
+
+export function activate(context: vscode.ExtensionContext): void {
+  let config = safeReadConfig();
+  const client = new KeeraClient(config.serverUrl);
+  const state = new KeeraState(client);
+  const terminalManager = new KeeraTerminalManager(
+    () => client.getServerUrl(),
+    () => {
+      void state.refresh();
+    },
+  );
+
+  const agentsProvider = new AgentsTreeProvider(state);
+  const inboxProvider = new InboxTreeProvider(state);
+  const tasksProvider = new TasksTreeProvider(state);
+  const worktreesProvider = new WorktreesTreeProvider(state);
+
+  const agentsView = vscode.window.createTreeView('keera.agentsView', {
+    treeDataProvider: agentsProvider,
+    showCollapseAll: true,
+  });
+  const inboxView = vscode.window.createTreeView('keera.inboxView', {
+    treeDataProvider: inboxProvider,
+  });
+  const tasksView = vscode.window.createTreeView('keera.tasksView', {
+    treeDataProvider: tasksProvider,
+  });
+  const worktreesView = vscode.window.createTreeView('keera.worktreesView', {
+    treeDataProvider: worktreesProvider,
+  });
+
+  const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
+  statusBar.command = 'keera.refresh';
+  statusBar.show();
+
+  const updateChrome = () => {
+    const searchQuery = state.projectSearchQuery.trim();
+    agentsView.description = searchQuery ? `Search: "${searchQuery}"` : undefined;
+    void vscode.commands.executeCommand(
+      'setContext',
+      'keera.projectSearchActive',
+      Boolean(searchQuery),
+    );
+
+    const activeProject = state.getActiveProject();
+    tasksView.description = activeProject ? activeProject.name : undefined;
+    worktreesView.description = activeProject ? activeProject.name : undefined;
+
+    const pendingCount = state.pendingQuestions.length;
+    inboxView.badge =
+      pendingCount > 0
+        ? { value: pendingCount, tooltip: `${pendingCount} pending inbox item(s)` }
+        : undefined;
+
+    if (!state.connected) {
+      statusBar.text = '$(plug) Keera: Offline';
+      statusBar.tooltip = state.lastError ?? 'Click to retry connecting to Keera';
+      statusBar.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
+      return;
+    }
+
+    const runningCount = state.getRunningAgentCount();
+    const parts = [`${runningCount} running`];
+    if (pendingCount > 0) {
+      parts.push(`${pendingCount} inbox`);
+    }
+    statusBar.text = `$(hubot) Keera: ${parts.join(' · ')}`;
+    statusBar.tooltip = `Connected to ${client.getServerUrl()} (click to refresh)`;
+    statusBar.backgroundColor =
+      pendingCount > 0
+        ? new vscode.ThemeColor('statusBarItem.warningBackground')
+        : undefined;
+  };
+
+  const stateSub = state.onDidChange(updateChrome);
+
+  let pollTimer: NodeJS.Timeout | undefined;
+  const startPolling = () => {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+    }
+    pollTimer = setInterval(() => {
+      void state.refresh();
+    }, config.pollIntervalMs);
+  };
+
+  const configSub = vscode.workspace.onDidChangeConfiguration((event) => {
+    if (event.affectsConfiguration('keera')) {
+      config = safeReadConfig();
+      client.setServerUrl(config.serverUrl);
+      warnIfInsecureRemoteUrl(config.serverUrl);
+      startPolling();
+      void state.refresh();
+    }
+  });
+
+  const openAgentFolder = async (node: AgentNode): Promise<void> => {
+    await openAgentDirectory({
+      agent: node.agent,
+      project: node.project,
+      getWorktrees: () => state.getWorktreesForProject(node.project.id),
+      openFolder: async (dirPath) => {
+        await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(dirPath), true);
+      },
+      showError: (message) => {
+        vscode.window.showErrorMessage(message);
+      },
+    });
+  };
+
+  const agentClickHandler = new AgentClickHandler<AgentNode>({
+    onSingleClick: (node) => {
+      terminalManager.openAgentTerminal(node.project, node.agent);
+    },
+    onDoubleClick: async (node) => {
+      await openAgentFolder(node);
+    },
+  });
+
+  const commands: vscode.Disposable[] = [
+    vscode.commands.registerCommand('keera.refresh', async () => {
+      await state.refresh();
+    }),
+
+    vscode.commands.registerCommand('keera.searchProjects', async () => {
+      const input = await vscode.window.showInputBox({
+        title: 'Search Keera Projects',
+        prompt: 'Filter projects by name, slug, or path (includes hidden projects). Leave empty to clear.',
+        placeHolder: 'Type project name, slug, or path...',
+        value: state.projectSearchQuery,
+      });
+      if (input === undefined) {
+        return;
+      }
+      state.setProjectSearchQuery(input);
+    }),
+
+    vscode.commands.registerCommand('keera.clearProjectSearch', () => {
+      state.clearProjectSearch();
+    }),
+
+    vscode.commands.registerCommand('keera.hideProject', async (node?: ProjectNode) => {
+      let target = node?.project;
+      if (!target) {
+        const visibleProjects = state.getVisibleProjects();
+        if (visibleProjects.length === 0) {
+          vscode.window.showInformationMessage('No visible Keera projects to hide.');
+          return;
+        }
+        const picked = await vscode.window.showQuickPick(
+          visibleProjects.map((project) => ({
+            label: project.name,
+            description: project.path,
+            project,
+          })),
+          { placeHolder: 'Select a project to hide from the sidebar' },
+        );
+        target = picked?.project;
+      }
+      if (!target) {
+        return;
+      }
+      try {
+        await state.setProjectHidden(target.id, true);
+      } catch (error) {
+        showError('Failed to hide project', error);
+      }
+    }),
+
+    vscode.commands.registerCommand('keera.unhideProject', async (node?: ProjectNode) => {
+      let target = node?.project;
+      if (!target) {
+        const hiddenProjects = state.getHiddenProjects();
+        if (hiddenProjects.length === 0) {
+          vscode.window.showInformationMessage('No hidden Keera projects to unhide.');
+          return;
+        }
+        const picked = await vscode.window.showQuickPick(
+          hiddenProjects.map((project) => ({
+            label: project.name,
+            description: project.path,
+            project,
+          })),
+          { placeHolder: 'Select a hidden project to restore to the sidebar' },
+        );
+        target = picked?.project;
+      }
+      if (!target) {
+        return;
+      }
+      try {
+        await state.setProjectHidden(target.id, false);
+      } catch (error) {
+        showError('Failed to unhide project', error);
+      }
+    }),
+
+    vscode.commands.registerCommand('keera.selectProject', async (node?: ProjectNode) => {
+      if (node?.project) {
+        await state.setActiveProject(node.project.id);
+        return;
+      }
+      if (state.projects.length === 0) {
+        vscode.window.showInformationMessage('No Keera projects available.');
+        return;
+      }
+      const picked = await vscode.window.showQuickPick(
+        state.projects.map((project) => ({
+          label: project.name,
+          description: project.hidden ? `${project.path} · hidden` : project.path,
+          project,
+        })),
+        { placeHolder: 'Select active Keera project' },
+      );
+      if (picked) {
+        await state.setActiveProject(picked.project.id);
+      }
+    }),
+
+    vscode.commands.registerCommand('keera.handleAgentClick', async (node?: AgentNode) => {
+      if (node?.project && node?.agent) {
+        await agentClickHandler.handleClick(node);
+        return;
+      }
+      await pickAndOpenAgentTerminal(state, terminalManager);
+    }),
+
+    vscode.commands.registerCommand('keera.openAgentFolder', async (node?: AgentNode) => {
+      if (!node?.project || !node?.agent) {
+        return;
+      }
+      await openAgentFolder(node);
+    }),
+
+    vscode.commands.registerCommand('keera.openAgentTerminal', (node?: AgentNode) => {
+      if (node?.project && node?.agent) {
+        terminalManager.openAgentTerminal(node.project, node.agent);
+        return;
+      }
+      void pickAndOpenAgentTerminal(state, terminalManager);
+    }),
+
+    vscode.commands.registerCommand('keera.restartAgentCli', (node?: AgentNode) => {
+      if (!node?.agent) {
+        return;
+      }
+      const restarted = terminalManager.restartAgentCli(node.agent.id);
+      if (!restarted) {
+        terminalManager.openAgentTerminal(node.project, node.agent);
+      }
+    }),
+
+    vscode.commands.registerCommand('keera.openEngineeringManager', () => {
+      terminalManager.openEngineeringManagerTerminal();
+    }),
+
+    vscode.commands.registerCommand('keera.spawnAgent', async (node?: ProjectNode) => {
+      const project = node?.project ?? state.getActiveProject() ?? state.projects[0];
+      if (!project) {
+        vscode.window.showWarningMessage('No Keera project available to spawn an agent.');
+        return;
+      }
+
+      const name = await vscode.window.showInputBox({
+        prompt: `Agent name for ${project.name}`,
+        placeHolder: 'e.g. Backend Engineer',
+        validateInput: (value) => (value.trim() ? undefined : 'Agent name is required'),
+      });
+      if (!name) {
+        return;
+      }
+
+      const rolePick = await vscode.window.showQuickPick(AGENT_TYPE_OPTIONS, {
+        placeHolder: 'Select agent role',
+      });
+      if (!rolePick) {
+        return;
+      }
+
+      const providerPick = await vscode.window.showQuickPick(PROVIDER_OPTIONS, {
+        placeHolder: 'Select provider',
+      });
+      if (!providerPick) {
+        return;
+      }
+
+      const complexityPick = await vscode.window.showQuickPick(COMPLEXITY_OPTIONS, {
+        placeHolder: 'Select complexity tier',
+      });
+      if (!complexityPick) {
+        return;
+      }
+
+      const initialMessage = await vscode.window.showInputBox({
+        prompt: 'Optional initial prompt to send to the agent (leave empty to open interactively)',
+        placeHolder: 'Optional task instructions...',
+      });
+
+      try {
+        const agent = await client.spawnAgent(project.id, {
+          name: name.trim(),
+          agent_type: rolePick.value,
+          provider: providerPick.label,
+          complexity: complexityPick.value,
+          message: initialMessage?.trim() || undefined,
+        });
+        await state.refresh();
+        terminalManager.openAgentTerminal(project, agent);
+      } catch (error) {
+        showError('Failed to spawn agent', error);
+      }
+    }),
+
+    vscode.commands.registerCommand('keera.deleteAgent', async (node?: AgentNode) => {
+      if (!node?.agent) {
+        return;
+      }
+      const confirm = await vscode.window.showWarningMessage(
+        `Delete agent "${node.agent.name}" from ${node.project.name}?`,
+        { modal: true },
+        'Delete',
+      );
+      if (confirm !== 'Delete') {
+        return;
+      }
+      try {
+        await client.deleteAgent(node.agent.id);
+        await state.refresh();
+      } catch (error) {
+        showError('Failed to delete agent', error);
+      }
+    }),
+
+    vscode.commands.registerCommand('keera.answerQuestion', async (node?: QuestionNode) => {
+      const question = node?.question ?? state.pendingQuestions[0];
+      if (!question) {
+        vscode.window.showInformationMessage('No pending inbox items.');
+        return;
+      }
+
+      let choices: string[] = [];
+      let text = '';
+
+      if (question.options.length > 0) {
+        if (question.multi_select) {
+          const picked = await vscode.window.showQuickPick(
+            question.options.map((opt) => ({
+              label: opt.label,
+              description: opt.recommended ? 'Recommended' : undefined,
+              detail: opt.description ?? undefined,
+            })),
+            {
+              canPickMany: true,
+              title: question.header || 'Agent Question',
+              placeHolder: question.question,
+            },
+          );
+          if (!picked || picked.length === 0) {
+            return;
+          }
+          choices = picked.map((p) => p.label);
+        } else {
+          const customOption = {
+            label: '$(edit) Custom response...',
+            description: 'Type a custom reply',
+            isCustom: true,
+          };
+          const picked = await vscode.window.showQuickPick(
+            [
+              ...question.options.map((opt) => ({
+                label: opt.label,
+                description: opt.recommended ? 'Recommended' : undefined,
+                detail: opt.description ?? undefined,
+                isCustom: false,
+              })),
+              customOption,
+            ],
+            {
+              title: question.header || (question.kind === 'permission' ? 'Permission Request' : 'Agent Question'),
+              placeHolder: question.question,
+            },
+          );
+          if (!picked) {
+            return;
+          }
+          if (picked.isCustom) {
+            const input = await vscode.window.showInputBox({
+              title: question.header || 'Custom Response',
+              prompt: question.question,
+              validateInput: (val) => (val.trim() ? undefined : 'Response cannot be empty'),
+            });
+            if (!input) {
+              return;
+            }
+            text = input.trim();
+          } else {
+            choices = [picked.label];
+          }
+        }
+      } else {
+        const input = await vscode.window.showInputBox({
+          title: question.header || 'Agent Question',
+          prompt: question.question,
+          validateInput: (val) => (val.trim() ? undefined : 'Response cannot be empty'),
+        });
+        if (!input) {
+          return;
+        }
+        text = input.trim();
+      }
+
+      try {
+        await client.answerQuestion(question.id, choices, text);
+        await state.refresh();
+      } catch (error) {
+        showError('Failed to send answer', error);
+      }
+    }),
+
+    vscode.commands.registerCommand('keera.createTask', async () => {
+      const project = state.getActiveProject();
+      if (!project) {
+        vscode.window.showWarningMessage('Select a Keera project first.');
+        return;
+      }
+
+      const title = await vscode.window.showInputBox({
+        prompt: `New task title for ${project.name}`,
+        placeHolder: 'e.g. Add keyboard shortcuts to terminal panel',
+        validateInput: (val) => (val.trim() ? undefined : 'Title is required'),
+      });
+      if (!title) {
+        return;
+      }
+
+      const body = await vscode.window.showInputBox({
+        prompt: 'Optional task description',
+        placeHolder: 'Acceptance criteria or details...',
+      });
+
+      const priority = await vscode.window.showQuickPick(['medium', 'high', 'low'], {
+        placeHolder: 'Select task priority',
+      });
+      if (!priority) {
+        return;
+      }
+
+      try {
+        await client.createTask(project.id, {
+          title: title.trim(),
+          body: body?.trim() || undefined,
+          priority,
+        });
+        await state.refresh();
+      } catch (error) {
+        showError('Failed to create task', error);
+      }
+    }),
+
+    vscode.commands.registerCommand('keera.updateTaskStatus', async (node?: TaskNode) => {
+      if (!node?.task) {
+        return;
+      }
+      const nextStatus = await vscode.window.showQuickPick(TASK_STATUS_OPTIONS, {
+        title: `Update status for #${node.task.id}: ${node.task.title}`,
+        placeHolder: `Current: ${node.task.status}`,
+      });
+      if (!nextStatus || nextStatus === node.task.status) {
+        return;
+      }
+      try {
+        await client.updateTaskStatus(node.task.id, nextStatus as TaskStatus);
+        await state.refresh();
+      } catch (error) {
+        showError('Failed to update task status', error);
+      }
+    }),
+
+    vscode.commands.registerCommand('keera.deleteTask', async (node?: TaskNode) => {
+      if (!node?.task) {
+        return;
+      }
+      const confirm = await vscode.window.showWarningMessage(
+        `Delete task #${node.task.id} "${node.task.title}"?`,
+        { modal: true },
+        'Delete',
+      );
+      if (confirm !== 'Delete') {
+        return;
+      }
+      try {
+        await client.deleteTask(node.task.id);
+        await state.refresh();
+      } catch (error) {
+        showError('Failed to delete task', error);
+      }
+    }),
+
+    vscode.commands.registerCommand('keera.openWorktree', async (node?: WorktreeNode) => {
+      if (!node?.worktree) {
+        return;
+      }
+      const resolved = path.resolve(node.worktree.path);
+      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+        vscode.window.showErrorMessage('Worktree directory does not exist on disk.');
+        return;
+      }
+      await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(resolved), true);
+    }),
+
+    vscode.commands.registerCommand('keera.openInBrowser', async () => {
+      try {
+        const parsed = validateServerUrl(client.getServerUrl());
+        await vscode.env.openExternal(vscode.Uri.parse(parsed.toString()));
+      } catch (error) {
+        showError('Invalid Keera server URL', error);
+      }
+    }),
+
+    vscode.commands.registerCommand('keera.configureServer', async () => {
+      await vscode.commands.executeCommand('workbench.action.openSettings', 'keera.serverUrl');
+    }),
+  ];
+
+  context.subscriptions.push(
+    state,
+    terminalManager,
+    agentsProvider,
+    inboxProvider,
+    tasksProvider,
+    worktreesProvider,
+    agentsView,
+    inboxView,
+    tasksView,
+    worktreesView,
+    statusBar,
+    stateSub,
+    configSub,
+    ...commands,
+    new vscode.Disposable(() => {
+      if (pollTimer) {
+        clearInterval(pollTimer);
+      }
+    }),
+  );
+
+  warnIfInsecureRemoteUrl(config.serverUrl);
+  updateChrome();
+  startPolling();
+  void state.refresh();
+}
+
+export function deactivate(): void {
+  // All resources are cleaned up via context.subscriptions
+}
+
+function safeReadConfig() {
+  try {
+    return getKeeraConfig();
+  } catch (error) {
+    showError('Invalid Keera configuration, falling back to default', error);
+    return { serverUrl: 'http://127.0.0.1:4545', pollIntervalMs: 5000 };
+  }
+}
+
+function warnIfInsecureRemoteUrl(serverUrl: string): void {
+  try {
+    const parsed = validateServerUrl(serverUrl);
+    if (parsed.protocol === 'http:' && !isLoopbackHost(parsed.hostname)) {
+      vscode.window.showWarningMessage(
+        'Keera server URL uses plain HTTP for a non-local host. Consider using HTTPS.',
+      );
+    }
+  } catch {
+    // Handled elsewhere
+  }
+}
+
+async function pickAndOpenAgentTerminal(
+  state: KeeraState,
+  terminalManager: KeeraTerminalManager,
+): Promise<void> {
+  const items: Array<{ label: string; description: string; projectId: number; agentId: number }> = [];
+  for (const project of state.projects) {
+    for (const agent of state.agentsByProject.get(project.id) ?? []) {
+      items.push({
+        label: agent.name,
+        description: `${project.name} · ${agent.status}`,
+        projectId: project.id,
+        agentId: agent.id,
+      });
+    }
+  }
+  if (items.length === 0) {
+    vscode.window.showInformationMessage('No Keera agents found.');
+    return;
+  }
+  const picked = await vscode.window.showQuickPick(items, {
+    placeHolder: 'Select an agent to open its terminal',
+  });
+  if (!picked) {
+    return;
+  }
+  const project = state.getProjectById(picked.projectId);
+  const agent = (state.agentsByProject.get(picked.projectId) ?? []).find(
+    (a) => a.id === picked.agentId,
+  );
+  if (project && agent) {
+    terminalManager.openAgentTerminal(project, agent);
+  }
+}
+
+function showError(prefix: string, error: unknown): void {
+  const message = error instanceof Error ? error.message : 'Unexpected error';
+  vscode.window.showErrorMessage(`${prefix}: ${message}`);
+}

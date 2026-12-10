@@ -1,0 +1,715 @@
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import path from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import {
+  AgentClickHandler,
+  openAgentDirectory,
+  resolveAgentDirectory,
+} from '../src/agentFolder';
+import { KeeraApiError, KeeraClient } from '../src/keeraClient';
+import {
+  filterSidebarProjects,
+  isProjectHidden,
+  mergeProjectVisibility,
+} from '../src/projectFilter';
+import {
+  KeeraProject,
+  KeeraWorktree,
+  normalizeAgent,
+  normalizeQuestion,
+  normalizeTask,
+} from '../src/types';
+import { buildWebSocketUrl, isLoopbackHost, validateServerUrl } from '../src/urlUtils';
+
+describe('urlUtils', () => {
+  it('validates http and https URLs and rejects other schemes', () => {
+    assert.equal(validateServerUrl('http://127.0.0.1:4545').origin, 'http://127.0.0.1:4545');
+    assert.equal(validateServerUrl('https://keera.example.com/').origin, 'https://keera.example.com');
+    assert.throws(() => validateServerUrl('file:///etc/passwd'), /http:\/\/ or https:\/\//);
+    assert.throws(() => validateServerUrl('javascript:alert(1)'), /http:\/\/ or https:\/\//);
+    assert.throws(() => validateServerUrl('not a url'), /Invalid Keera server URL/);
+  });
+
+  it('detects loopback hosts accurately', () => {
+    assert.equal(isLoopbackHost('127.0.0.1'), true);
+    assert.equal(isLoopbackHost('localhost'), true);
+    assert.equal(isLoopbackHost('::1'), true);
+    assert.equal(isLoopbackHost('192.168.1.10'), false);
+    assert.equal(isLoopbackHost('keera.example.com'), false);
+  });
+
+  it('builds ws and wss URLs with encoded query parameters', () => {
+    assert.equal(
+      buildWebSocketUrl('http://127.0.0.1:4545', '/my-app/ws', { agent_id: 42 }),
+      'ws://127.0.0.1:4545/my-app/ws?agent_id=42',
+    );
+    assert.equal(
+      buildWebSocketUrl('https://keera.example.com', '/engineering-manager/ws'),
+      'wss://keera.example.com/engineering-manager/ws',
+    );
+  });
+});
+
+describe('JSON:API normalizers', () => {
+  it('normalizes agent JSON:API resources including stringified flags and integer booleans', () => {
+    const agent = normalizeAgent({
+      type: 'agents',
+      id: '7',
+      attributes: {
+        project_id: 3,
+        name: 'Backend Engineer',
+        slug: 'backend-engineer',
+        provider: 'claude',
+        model: 'claude-opus-5',
+        agent_type: 'software_engineer',
+        status: 'running',
+        flags: '{"plan_mode":true,"max_turns":20}',
+        dangerously_skip_permissions: 1,
+        plan_mode: 0,
+      },
+    });
+
+    assert.equal(agent.id, 7);
+    assert.equal(agent.project_id, 3);
+    assert.equal(agent.flags.plan_mode, true);
+    assert.equal(agent.flags.max_turns, 20);
+    assert.equal(agent.dangerously_skip_permissions, true);
+    assert.equal(agent.plan_mode, false);
+  });
+
+  it('normalizes inbox question resources', () => {
+    const question = normalizeQuestion({
+      id: '19',
+      attributes: {
+        agent_id: 7,
+        project_id: 3,
+        kind: 'permission',
+        question: 'Allow running npm test?',
+        header: 'Bash',
+        options: [{ label: 'Allow', description: 'Run once', recommended: true }],
+        multi_select: false,
+        status: 'pending',
+        agent_name: 'QA',
+        project_name: 'Keera',
+      },
+    });
+
+    assert.equal(question.id, 19);
+    assert.equal(question.kind, 'permission');
+    assert.equal(question.options.length, 1);
+    assert.equal(question.options[0].recommended, true);
+    assert.equal(question.agent_name, 'QA');
+  });
+
+  it('normalizes task resources', () => {
+    const task = normalizeTask({
+      type: 'tasks',
+      id: '101',
+      attributes: {
+        project_id: 3,
+        title: 'Build VS Code client',
+        body: 'Implement sidebar and terminal bridge',
+        status: 'in_progress',
+        priority: 'high',
+        assignees: ['Backend Engineer'],
+      },
+    });
+
+    assert.equal(task.id, 101);
+    assert.equal(task.status, 'in_progress');
+    assert.deepEqual(task.assignees, ['Backend Engineer']);
+  });
+});
+
+describe('projectFilter', () => {
+  const sampleProjects: KeeraProject[] = [
+    {
+      id: 1,
+      name: 'Keera Web',
+      slug: 'keera-web',
+      path: '/repos/keera-web',
+      language: 'typescript',
+      workspace_id: 1,
+      claude_status: 'idle',
+      hidden: false,
+    },
+    {
+      id: 2,
+      name: 'Keera Legacy',
+      slug: 'keera-legacy',
+      path: '/repos/archive/keera-legacy',
+      language: 'python',
+      workspace_id: 1,
+      claude_status: 'idle',
+      hidden: true,
+    },
+    {
+      id: 3,
+      name: 'Billing API',
+      slug: 'billing-api',
+      path: '/repos/billing-api',
+      language: 'go',
+      workspace_id: null,
+      claude_status: 'running',
+      hidden: false,
+    },
+    {
+      id: 4,
+      name: 'Secret Billing Worker',
+      slug: 'billing-worker',
+      path: '/repos/hidden/billing-worker',
+      language: 'go',
+      workspace_id: null,
+      claude_status: 'idle',
+      hidden: true,
+    },
+  ];
+
+  it('excludes hidden projects from the default sidebar list', () => {
+    const visible = filterSidebarProjects(sampleProjects, '');
+    assert.deepEqual(
+      visible.map((project) => project.id),
+      [1, 3],
+    );
+    assert.equal(visible.every((project) => !isProjectHidden(project)), true);
+  });
+
+  it('searches across both visible and hidden projects by name, slug, and path', () => {
+    const byName = filterSidebarProjects(sampleProjects, 'keera');
+    assert.deepEqual(
+      byName.map((project) => project.id),
+      [1, 2],
+    );
+
+    const bySlug = filterSidebarProjects(sampleProjects, 'BILLING-WORKER');
+    assert.deepEqual(
+      bySlug.map((project) => project.id),
+      [4],
+    );
+
+    const byPath = filterSidebarProjects(sampleProjects, '/repos/archive/');
+    assert.deepEqual(
+      byPath.map((project) => project.id),
+      [2],
+    );
+  });
+
+  it('restores hidden-project exclusion when the search query is cleared', () => {
+    const searched = filterSidebarProjects(sampleProjects, 'billing');
+    assert.deepEqual(
+      searched.map((project) => project.id),
+      [3, 4],
+    );
+
+    const cleared = filterSidebarProjects(sampleProjects, '   ');
+    assert.deepEqual(
+      cleared.map((project) => project.id),
+      [1, 3],
+    );
+  });
+
+  it('derives hidden state by comparing visible and include_hidden project lists', () => {
+    const visibleResponse: KeeraProject[] = [
+      {
+        id: 1,
+        name: 'Visible App',
+        slug: 'visible-app',
+        path: '/tmp/visible-app',
+        language: 'typescript',
+        workspace_id: null,
+        claude_status: 'idle',
+      },
+    ];
+    const allResponse: KeeraProject[] = [
+      ...visibleResponse,
+      {
+        id: 2,
+        name: 'Hidden App',
+        slug: 'hidden-app',
+        path: '/tmp/hidden-app',
+        language: 'python',
+        workspace_id: null,
+        claude_status: 'idle',
+      },
+    ];
+
+    const merged = mergeProjectVisibility(visibleResponse, allResponse);
+    assert.equal(merged.length, 2);
+    assert.equal(merged[0].hidden, false);
+    assert.equal(merged[1].hidden, true);
+    assert.deepEqual(
+      filterSidebarProjects(merged, '').map((p) => p.id),
+      [1],
+    );
+    assert.deepEqual(
+      filterSidebarProjects(merged, 'app').map((p) => p.id),
+      [1, 2],
+    );
+  });
+});
+
+describe('KeeraClient', () => {
+  let server: http.Server;
+  let baseUrl: string;
+  let client: KeeraClient;
+  let visibilityUpdates: Array<{ projectId: number; hidden: boolean }> = [];
+
+  before(async () => {
+    visibilityUpdates = [];
+    server = http.createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+
+      if (req.method === 'GET' && url.pathname === '/api/projects') {
+        const page = Number(url.searchParams.get('page') ?? '1');
+        const includeHidden = url.searchParams.get('include_hidden') === '1';
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (page === 1) {
+          const items = Array.from({ length: 10 }, (_, idx) => ({
+            id: idx + 1,
+            name: `Project ${idx + 1}`,
+            slug: `project-${idx + 1}`,
+            path: `/tmp/project-${idx + 1}`,
+            language: 'typescript',
+            workspace_id: null,
+            claude_status: 'idle',
+          }));
+          res.end(JSON.stringify(items));
+        } else {
+          const secondPage = [
+            {
+              id: 11,
+              name: 'Project 11',
+              slug: 'project-11',
+              path: '/tmp/project-11',
+              language: 'python',
+              workspace_id: 1,
+              claude_status: 'running',
+            },
+          ];
+          if (includeHidden) {
+            secondPage.push({
+              id: 12,
+              name: 'Hidden Project 12',
+              slug: 'hidden-project-12',
+              path: '/tmp/hidden-project-12',
+              language: 'rust',
+              workspace_id: 1,
+              claude_status: 'idle',
+            });
+          }
+          res.end(JSON.stringify(secondPage));
+        }
+        return;
+      }
+
+      if (req.method === 'PATCH' && /^\/api\/projects\/\d+\/visibility$/.test(url.pathname)) {
+        const projectId = Number(url.pathname.split('/')[3]);
+        let body = '';
+        req.on('data', (chunk) => {
+          body += chunk;
+        });
+        req.on('end', () => {
+          const parsed = JSON.parse(body) as { hidden: boolean };
+          visibilityUpdates.push({ projectId, hidden: parsed.hidden });
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              data: {
+                type: 'projects',
+                id: String(projectId),
+                attributes: {
+                  hidden: parsed.hidden,
+                  last_opened_at: parsed.hidden ? null : '2026-12-10 23:45:00',
+                },
+              },
+            }),
+          );
+        });
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/projects/1/agents') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            data: [
+              {
+                type: 'agents',
+                id: '5',
+                attributes: {
+                  project_id: 1,
+                  name: 'PM',
+                  slug: 'pm',
+                  provider: 'claude',
+                  model: 'claude-opus-5',
+                  agent_type: 'pm',
+                  status: 'idle',
+                  flags: '{}',
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/agent-questions/12/answer') {
+        let body = '';
+        req.on('data', (chunk) => {
+          body += chunk;
+        });
+        req.on('end', () => {
+          const parsed = JSON.parse(body) as { choices: string[]; text: string };
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              data: {
+                id: '12',
+                attributes: {
+                  agent_id: 5,
+                  project_id: 1,
+                  kind: 'question',
+                  question: 'Proceed?',
+                  options: [],
+                  multi_select: false,
+                  status: 'answered',
+                  answer: parsed.choices[0] ?? parsed.text,
+                },
+              },
+            }),
+          );
+        });
+        return;
+      }
+
+      if (req.method === 'DELETE' && url.pathname === '/api/tasks/99') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Not found' }));
+    });
+
+    await new Promise<void>((resolve) => {
+      server.listen(0, '127.0.0.1', () => resolve());
+    });
+
+    const address = server.address();
+    assert(address && typeof address === 'object');
+    baseUrl = `http://127.0.0.1:${address.port}`;
+    client = new KeeraClient(baseUrl);
+  });
+
+  after(async () => {
+    await new Promise<void>((resolve, reject) => {
+      server.close((err) => (err ? reject(err) : resolve()));
+    });
+  });
+
+  it('paginates /api/projects until a short page is returned', async () => {
+    const visibleProjects = await client.listProjects();
+    assert.equal(visibleProjects.length, 11);
+    assert.equal(visibleProjects[0].slug, 'project-1');
+    assert.equal(visibleProjects[10].slug, 'project-11');
+
+    const allProjects = await client.listProjects({ includeHidden: true });
+    assert.equal(allProjects.length, 12);
+    assert.equal(allProjects[11].slug, 'hidden-project-12');
+
+    const merged = mergeProjectVisibility(visibleProjects, allProjects);
+    assert.equal(merged[10].hidden, false);
+    assert.equal(merged[11].hidden, true);
+  });
+
+  it('hides and unhides projects via PATCH /api/projects/:id/visibility', async () => {
+    await client.setProjectVisibility(11, true);
+    await client.setProjectVisibility(11, false);
+    assert.deepEqual(visibilityUpdates, [
+      { projectId: 11, hidden: true },
+      { projectId: 11, hidden: false },
+    ]);
+  });
+
+  it('lists and normalizes project agents', async () => {
+    const agents = await client.listAgents(1);
+    assert.equal(agents.length, 1);
+    assert.equal(agents[0].id, 5);
+    assert.equal(agents[0].name, 'PM');
+  });
+
+  it('submits inbox question answers', async () => {
+    const answered = await client.answerQuestion(12, ['Yes'], '');
+    assert.equal(answered.status, 'answered');
+    assert.equal(answered.answer, 'Yes');
+  });
+
+  it('handles 204 No Content on DELETE', async () => {
+    await assert.doesNotReject(() => client.deleteTask(99));
+  });
+
+  it('throws KeeraApiError with server error message on 404', async () => {
+    await assert.rejects(
+      () => client.listAgents(999),
+      (err: unknown) =>
+        err instanceof KeeraApiError && err.status === 404 && err.message === 'Not found',
+    );
+  });
+});
+
+describe('agentFolder', () => {
+  const makeWorktree = (overrides: Partial<KeeraWorktree>): KeeraWorktree => ({
+    path: '/workspace/repo',
+    branch: 'main',
+    head: 'abc123',
+    detached: false,
+    is_main: false,
+    is_current: false,
+    locked: false,
+    prunable: false,
+    agent_id: null,
+    agent_name: null,
+    ...overrides,
+  });
+
+  it('normalizes agent worktree metadata fields', () => {
+    const agent = normalizeAgent({
+      type: 'agents',
+      id: '42',
+      attributes: {
+        project_id: 1,
+        name: 'Extension Engineer',
+        slug: 'extension-engineer',
+        use_worktree: 1,
+        worktree_branch: 'worktree-agent-42',
+        working_directory: '/tmp/custom-dir',
+      },
+    });
+
+    assert.equal(agent.use_worktree, true);
+    assert.equal(agent.worktree_branch, 'worktree-agent-42');
+    assert.equal(agent.working_directory, '/tmp/custom-dir');
+  });
+
+  it('resolves the worktree path matched by agent_id over the project path', () => {
+    const result = resolveAgentDirectory({
+      agent: { id: 42, use_worktree: true, worktree_branch: 'worktree-agent-42', working_directory: null },
+      project: { path: '/workspace/repo' },
+      worktrees: [
+        makeWorktree({ path: '/workspace/repo', branch: 'main', is_main: true, agent_id: null }),
+        makeWorktree({
+          path: '/workspace/repo/.claude/worktrees/agent-42',
+          branch: 'worktree-agent-42',
+          agent_id: 42,
+        }),
+      ],
+    });
+
+    assert.deepEqual(result, {
+      path: path.resolve('/workspace/repo/.claude/worktrees/agent-42'),
+      source: 'worktree',
+    });
+  });
+
+  it('resolves the worktree path matched by worktree_branch when agent_id is missing', () => {
+    const result = resolveAgentDirectory({
+      agent: { id: 42, use_worktree: true, worktree_branch: 'feat/double-click', working_directory: null },
+      project: { path: '/workspace/repo' },
+      worktrees: [
+        makeWorktree({ path: '/workspace/repo', branch: 'feat/double-click', is_main: true, agent_id: null }),
+        makeWorktree({
+          path: '/workspace/repo/.worktrees/double-click',
+          branch: 'feat/double-click',
+          is_main: false,
+          agent_id: null,
+        }),
+      ],
+    });
+
+    assert.deepEqual(result, {
+      path: path.resolve('/workspace/repo/.worktrees/double-click'),
+      source: 'worktree',
+    });
+  });
+
+  it('uses agent working_directory when no worktree entry matches', () => {
+    const result = resolveAgentDirectory({
+      agent: { id: 42, use_worktree: false, worktree_branch: null, working_directory: '~/work/custom' },
+      project: { path: '/workspace/repo' },
+      worktrees: [],
+      homeDir: '/Users/tester',
+    });
+
+    assert.deepEqual(result, {
+      path: path.resolve('/Users/tester/work/custom'),
+      source: 'working_directory',
+    });
+  });
+
+  it('resolves conventional .claude/worktrees/agent-<id> when use_worktree is true and directory exists', () => {
+    const expected = path.join(path.resolve('/workspace/repo'), '.claude', 'worktrees', 'agent-77');
+    const result = resolveAgentDirectory({
+      agent: { id: 77, use_worktree: true, worktree_branch: null, working_directory: null },
+      project: { path: '/workspace/repo' },
+      worktrees: [],
+      isDirectory: (candidate) => candidate === expected,
+    });
+
+    assert.deepEqual(result, {
+      path: expected,
+      source: 'worktree',
+    });
+  });
+
+  it('falls back to project path when agent is not on a worktree', () => {
+    const result = resolveAgentDirectory({
+      agent: { id: 10, use_worktree: false, worktree_branch: null, working_directory: null },
+      project: { path: '~/projects/keera' },
+      worktrees: [
+        makeWorktree({ path: '/workspace/repo/.claude/worktrees/agent-99', agent_id: 99 }),
+      ],
+      homeDir: '/Users/tester',
+    });
+
+    assert.deepEqual(result, {
+      path: path.resolve('/Users/tester/projects/keera'),
+      source: 'project',
+    });
+  });
+
+  it('returns null when neither worktree nor project path exists', () => {
+    const result = resolveAgentDirectory({
+      agent: { id: 10, use_worktree: false, worktree_branch: null, working_directory: null },
+      project: { path: '   ' },
+      worktrees: [],
+    });
+
+    assert.equal(result, null);
+  });
+
+  it('opens the worktree directory when valid on disk', async () => {
+    const opened: string[] = [];
+    const errors: string[] = [];
+    const worktreePath = path.resolve('/workspace/repo/.claude/worktrees/agent-42');
+
+    const ok = await openAgentDirectory({
+      agent: { id: 42, name: 'Engineer', use_worktree: true, worktree_branch: null, working_directory: null },
+      project: { path: '/workspace/repo' },
+      getWorktrees: async () => [makeWorktree({ path: worktreePath, agent_id: 42 })],
+      isDirectory: (p) => p === worktreePath,
+      openFolder: (p) => {
+        opened.push(p);
+      },
+      showError: (msg) => {
+        errors.push(msg);
+      },
+    });
+
+    assert.equal(ok, true);
+    assert.deepEqual(opened, [worktreePath]);
+    assert.deepEqual(errors, []);
+  });
+
+  it('falls back to project directory when worktree lookup fails', async () => {
+    const opened: string[] = [];
+    const errors: string[] = [];
+    const projectPath = path.resolve('/workspace/repo');
+
+    const ok = await openAgentDirectory({
+      agent: { id: 10, name: 'PM', use_worktree: false, worktree_branch: null, working_directory: null },
+      project: { path: projectPath },
+      getWorktrees: async () => {
+        throw new Error('server unavailable');
+      },
+      isDirectory: (p) => p === projectPath,
+      openFolder: (p) => {
+        opened.push(p);
+      },
+      showError: (msg) => {
+        errors.push(msg);
+      },
+    });
+
+    assert.equal(ok, true);
+    assert.deepEqual(opened, [projectPath]);
+    assert.deepEqual(errors, []);
+  });
+
+  it('reports a clear error when no path is available or path is missing on disk', async () => {
+    const opened: string[] = [];
+    const errors: string[] = [];
+
+    const noPathOk = await openAgentDirectory({
+      agent: { id: 10, name: 'Orphan', use_worktree: false, worktree_branch: null, working_directory: null },
+      project: null,
+      getWorktrees: async () => [],
+      isDirectory: () => false,
+      openFolder: (p) => {
+        opened.push(p);
+      },
+      showError: (msg) => {
+        errors.push(msg);
+      },
+    });
+
+    assert.equal(noPathOk, false);
+    assert.deepEqual(opened, []);
+    assert.match(errors[0], /No directory path is available for agent "Orphan"/);
+
+    const missingOk = await openAgentDirectory({
+      agent: { id: 42, name: 'Engineer', use_worktree: true, worktree_branch: null, working_directory: null },
+      project: { path: '/workspace/repo' },
+      getWorktrees: async () => [makeWorktree({ path: '/missing/worktree', agent_id: 42 })],
+      isDirectory: () => false,
+      openFolder: (p) => {
+        opened.push(p);
+      },
+      showError: (msg) => {
+        errors.push(msg);
+      },
+    });
+
+    assert.equal(missingOk, false);
+    assert.deepEqual(opened, []);
+    assert.match(errors[1], /Worktree directory does not exist on disk/);
+  });
+
+  it('distinguishes single-click and double-click per agent without regressions', async () => {
+    let clock = 1000;
+    const events: string[] = [];
+
+    const handler = new AgentClickHandler<{ agent: { id: number; name: string } }>({
+      doubleClickWindowMs: 400,
+      now: () => clock,
+      onSingleClick: (target) => {
+        events.push(`single:${target.agent.id}`);
+      },
+      onDoubleClick: (target) => {
+        events.push(`double:${target.agent.id}`);
+      },
+    });
+
+    const agentA = { agent: { id: 1, name: 'A' } };
+    const agentB = { agent: { id: 2, name: 'B' } };
+
+    assert.equal(await handler.handleClick(agentA), 'single');
+    clock += 200;
+    assert.equal(await handler.handleClick(agentA), 'double');
+    clock += 100;
+    assert.equal(await handler.handleClick(agentA), 'single');
+    clock += 150;
+    assert.equal(await handler.handleClick(agentB), 'single');
+    clock += 500;
+    assert.equal(await handler.handleClick(agentB), 'single');
+
+    assert.deepEqual(events, [
+      'single:1',
+      'double:1',
+      'single:1',
+      'single:2',
+      'single:2',
+    ]);
+  });
+});
