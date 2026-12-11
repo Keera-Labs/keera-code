@@ -4,6 +4,7 @@
   "description": "VS Code client for Keera — orchestrate AI coding agents, attach live PTY terminals, answer Inbox prompts, and manage tasks and worktrees.",
   "version": "0.1.0",
   "publisher": "keera",
+  "license": "MIT",
   "engines": {
     "vscode": "^1.85.0"
   },
