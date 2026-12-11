@@ -14,6 +14,12 @@ import {
   resolveAgentDirectory,
   resolveValidAgentDirectory,
 } from '../src/agentFolder';
+import {
+  buildEngineeringManagerItem,
+  ENGINEERING_MANAGER_CONTEXT_VALUE,
+  ENGINEERING_MANAGER_VIEW_ID,
+  OPEN_ENGINEERING_MANAGER_COMMAND,
+} from '../src/engineeringManager';
 import { KeeraApiError, KeeraClient } from '../src/keeraClient';
 import {
   filterSidebarProjects,
@@ -927,5 +933,81 @@ describe('agentFiles', () => {
     assert.ok(inlineAgentMenus.includes('keera.browseAgentFiles'));
     assert.ok(inlineAgentMenus.includes('keera.openAgentFolder'));
     assert.ok(inlineAgentMenus.includes('keera.deleteAgent'));
+  });
+});
+
+describe('engineeringManager', () => {
+  it('builds item descriptors for ready, open, and offline states', () => {
+    const ready = buildEngineeringManagerItem({ connected: true, activeSession: false });
+    assert.equal(ready.label, 'Open Engineering Manager');
+    assert.equal(ready.description, 'ready');
+    assert.equal(ready.tooltip, 'Open the Engineering Manager panel');
+    assert.equal(ready.icon, 'organization');
+    assert.equal(ready.contextValue, ENGINEERING_MANAGER_CONTEXT_VALUE);
+    assert.equal(ready.command, OPEN_ENGINEERING_MANAGER_COMMAND);
+
+    const open = buildEngineeringManagerItem({ connected: true, activeSession: true });
+    assert.equal(open.description, 'open');
+    assert.equal(open.tooltip, 'Focus the Engineering Manager panel');
+    assert.equal(open.command, OPEN_ENGINEERING_MANAGER_COMMAND);
+
+    const offline = buildEngineeringManagerItem({ connected: false });
+    assert.equal(offline.description, 'offline');
+    assert.equal(offline.tooltip, 'Open Engineering Manager panel (Keera server offline)');
+    assert.equal(offline.command, OPEN_ENGINEERING_MANAGER_COMMAND);
+
+    const offlineWithError = buildEngineeringManagerItem({
+      connected: false,
+      lastError: 'ECONNREFUSED',
+    });
+    assert.equal(offlineWithError.description, 'offline');
+    assert.equal(offlineWithError.tooltip, 'Open Engineering Manager panel (ECONNREFUSED)');
+    assert.equal(offlineWithError.command, OPEN_ENGINEERING_MANAGER_COMMAND);
+  });
+
+  it('registers Engineering Manager view above Projects & Agents and wires open actions in package.json', () => {
+    const manifestPath = path.resolve(process.cwd(), 'package.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+      contributes: {
+        views: {
+          keera: Array<{ id: string; name: string }>;
+        };
+        commands: Array<{ command: string; icon?: string }>;
+        menus: {
+          'view/title': Array<{ command: string; when: string; group: string }>;
+          'view/item/context': Array<{ command: string; when: string; group: string }>;
+        };
+      };
+    };
+
+    const keeraViews = manifest.contributes.views.keera;
+    const emIndex = keeraViews.findIndex((view) => view.id === ENGINEERING_MANAGER_VIEW_ID);
+    const agentsIndex = keeraViews.findIndex((view) => view.id === 'keera.agentsView');
+
+    assert.notEqual(emIndex, -1);
+    assert.notEqual(agentsIndex, -1);
+    assert.ok(emIndex < agentsIndex, 'Engineering Manager view must appear above Projects & Agents');
+    assert.equal(keeraViews[emIndex].name, 'Engineering Manager');
+
+    const titleActions = manifest.contributes.menus['view/title'].filter(
+      (entry) => entry.when === `view == ${ENGINEERING_MANAGER_VIEW_ID}`,
+    );
+    assert.ok(
+      titleActions.some((entry) => entry.command === OPEN_ENGINEERING_MANAGER_COMMAND),
+      'Engineering Manager view title must expose openEngineeringManager',
+    );
+
+    const itemActions = manifest.contributes.menus['view/item/context'].filter(
+      (entry) =>
+        entry.when ===
+        `view == ${ENGINEERING_MANAGER_VIEW_ID} && viewItem == ${ENGINEERING_MANAGER_CONTEXT_VALUE}`,
+    );
+    assert.ok(
+      itemActions.some(
+        (entry) =>
+          entry.command === OPEN_ENGINEERING_MANAGER_COMMAND && entry.group.startsWith('inline'),
+      ),
+      'Engineering Manager item must expose inline openEngineeringManager action',
+    );
   });
 });

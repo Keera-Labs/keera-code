@@ -4,11 +4,13 @@ import * as vscode from 'vscode';
 import { confirmAndDeleteAgent } from './agentFiles';
 import { AgentClickHandler, openAgentDirectory } from './agentFolder';
 import { getKeeraConfig, isLoopbackHost, validateServerUrl } from './config';
+import { ENGINEERING_MANAGER_VIEW_ID } from './engineeringManager';
 import { KeeraClient } from './keeraClient';
 import { KeeraState } from './state';
 import { KeeraTerminalManager } from './terminalBridge';
 import { AgentType, TaskComplexity, TaskStatus } from './types';
 import { AgentNode, AgentsTreeProvider, ProjectNode } from './views/agentsView';
+import { EngineeringManagerTreeProvider } from './views/engineeringManagerView';
 import { InboxTreeProvider, QuestionNode } from './views/inboxView';
 import { TaskNode, TasksTreeProvider } from './views/tasksView';
 import { WorktreeNode, WorktreesTreeProvider } from './views/worktreesView';
@@ -55,11 +57,19 @@ export function activate(context: vscode.ExtensionContext): void {
     },
   );
 
+  const engineeringManagerProvider = new EngineeringManagerTreeProvider(
+    state,
+    () => terminalManager.isEngineeringManagerOpen(),
+    terminalManager.onDidChangeSessions,
+  );
   const agentsProvider = new AgentsTreeProvider(state);
   const inboxProvider = new InboxTreeProvider(state);
   const tasksProvider = new TasksTreeProvider(state);
   const worktreesProvider = new WorktreesTreeProvider(state);
 
+  const engineeringManagerView = vscode.window.createTreeView(ENGINEERING_MANAGER_VIEW_ID, {
+    treeDataProvider: engineeringManagerProvider,
+  });
   const agentsView = vscode.window.createTreeView('keera.agentsView', {
     treeDataProvider: agentsProvider,
     showCollapseAll: true,
@@ -582,10 +592,12 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(
     state,
     terminalManager,
+    engineeringManagerProvider,
     agentsProvider,
     inboxProvider,
     tasksProvider,
     worktreesProvider,
+    engineeringManagerView,
     agentsView,
     inboxView,
     tasksView,
