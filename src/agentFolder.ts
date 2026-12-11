@@ -20,6 +20,18 @@ export interface ResolveAgentDirectoryInput {
   homeDir?: string;
 }
 
+export interface ResolveValidAgentDirectoryOptions {
+  agent: Pick<KeeraAgent, 'id' | 'name' | 'use_worktree' | 'worktree_branch' | 'working_directory'>;
+  project?: Pick<KeeraProject, 'path'> | null;
+  getWorktrees: () => Promise<readonly KeeraWorktree[]> | readonly KeeraWorktree[];
+  isDirectory?: (candidatePath: string) => boolean;
+  homeDir?: string;
+}
+
+export type ValidAgentDirectoryResult =
+  | { ok: true; path: string; source: AgentDirectorySource }
+  | { ok: false; error: string };
+
 export interface OpenAgentDirectoryOptions {
   agent: Pick<KeeraAgent, 'id' | 'name' | 'use_worktree' | 'worktree_branch' | 'working_directory'>;
   project?: Pick<KeeraProject, 'path'> | null;
@@ -112,7 +124,9 @@ export function resolveAgentDirectory(
   return null;
 }
 
-export async function openAgentDirectory(options: OpenAgentDirectoryOptions): Promise<boolean> {
+export async function resolveValidAgentDirectory(
+  options: ResolveValidAgentDirectoryOptions,
+): Promise<ValidAgentDirectoryResult> {
   const checkIsDirectory = options.isDirectory ?? defaultIsDirectory;
   let worktrees: readonly KeeraWorktree[] = [];
   try {
@@ -130,17 +144,42 @@ export async function openAgentDirectory(options: OpenAgentDirectoryOptions): Pr
   });
 
   if (!resolution) {
-    options.showError(`No directory path is available for agent "${options.agent.name}".`);
-    return false;
+    return {
+      ok: false,
+      error: `No directory path is available for agent "${options.agent.name}".`,
+    };
   }
 
   if (!checkIsDirectory(resolution.path)) {
     const kindLabel = resolution.source === 'worktree' ? 'Worktree' : 'Project';
-    options.showError(`${kindLabel} directory does not exist on disk: ${resolution.path}`);
+    return {
+      ok: false,
+      error: `${kindLabel} directory does not exist on disk: ${resolution.path}`,
+    };
+  }
+
+  return {
+    ok: true,
+    path: resolution.path,
+    source: resolution.source,
+  };
+}
+
+export async function openAgentDirectory(options: OpenAgentDirectoryOptions): Promise<boolean> {
+  const result = await resolveValidAgentDirectory({
+    agent: options.agent,
+    project: options.project,
+    getWorktrees: options.getWorktrees,
+    isDirectory: options.isDirectory,
+    homeDir: options.homeDir,
+  });
+
+  if (!result.ok) {
+    options.showError(result.error);
     return false;
   }
 
-  await options.openFolder(resolution.path);
+  await options.openFolder(result.path);
   return true;
 }
 

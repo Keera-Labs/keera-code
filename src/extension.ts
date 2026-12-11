@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { confirmAndDeleteAgent } from './agentFiles';
 import { AgentClickHandler, openAgentDirectory } from './agentFolder';
 import { getKeeraConfig, isLoopbackHost, validateServerUrl } from './config';
 import { KeeraClient } from './keeraClient';
@@ -269,6 +270,17 @@ export function activate(context: vscode.ExtensionContext): void {
       await pickAndOpenAgentTerminal(state, terminalManager);
     }),
 
+    vscode.commands.registerCommand('keera.browseAgentFiles', async (node?: AgentNode) => {
+      if (!node?.project || !node?.agent) {
+        return;
+      }
+      try {
+        await agentsView.reveal(node, { expand: true, select: true, focus: true });
+      } catch (error) {
+        showError('Failed to open agent files', error);
+      }
+    }),
+
     vscode.commands.registerCommand('keera.openAgentFolder', async (node?: AgentNode) => {
       if (!node?.project || !node?.agent) {
         return;
@@ -356,23 +368,24 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
 
     vscode.commands.registerCommand('keera.deleteAgent', async (node?: AgentNode) => {
-      if (!node?.agent) {
+      if (!node?.agent || !node?.project) {
         return;
       }
-      const confirm = await vscode.window.showWarningMessage(
-        `Delete agent "${node.agent.name}" from ${node.project.name}?`,
-        { modal: true },
-        'Delete',
-      );
-      if (confirm !== 'Delete') {
-        return;
-      }
-      try {
-        await client.deleteAgent(node.agent.id);
-        await state.refresh();
-      } catch (error) {
-        showError('Failed to delete agent', error);
-      }
+      await confirmAndDeleteAgent({
+        agent: node.agent,
+        project: node.project,
+        confirm: async (message) => {
+          const answer = await vscode.window.showWarningMessage(
+            message,
+            { modal: true },
+            'Delete',
+          );
+          return answer === 'Delete';
+        },
+        deleteAgent: (agentId) => client.deleteAgent(agentId),
+        refresh: () => state.refresh(),
+        showError,
+      });
     }),
 
     vscode.commands.registerCommand('keera.answerQuestion', async (node?: QuestionNode) => {
