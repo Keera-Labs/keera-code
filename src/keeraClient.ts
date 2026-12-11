@@ -2,6 +2,7 @@ import {
   CreateTaskPayload,
   JsonApiResource,
   KeeraAgent,
+  KeeraCommand,
   KeeraProject,
   KeeraQuestion,
   KeeraTask,
@@ -9,6 +10,7 @@ import {
   SpawnAgentPayload,
   TaskStatus,
   normalizeAgent,
+  normalizeCommand,
   normalizeQuestion,
   normalizeTask,
 } from './types';
@@ -207,5 +209,17 @@ export class KeeraClient {
       `/api/projects/${encodeURIComponent(String(projectId))}/git/worktrees`,
     );
     return doc.worktrees ?? [];
+  }
+
+  public async listCommands(projectId: number, worktree?: string | null): Promise<KeeraCommand[]> {
+    const query =
+      worktree && worktree.trim()
+        ? `?worktree=${encodeURIComponent(worktree.trim())}`
+        : '';
+    const doc = await this.request<{ data?: JsonApiResource[] }>(
+      'GET',
+      `/api/projects/${encodeURIComponent(String(projectId))}/commands${query}`,
+    );
+    return (doc.data ?? []).map(normalizeCommand);
   }
 }

@@ -24,6 +24,12 @@ import {
 import { getKeeraConfig, isLoopbackHost, validateServerUrl } from './config';
 import { ENGINEERING_MANAGER_VIEW_ID } from './engineeringManager';
 import { KeeraClient } from './keeraClient';
+import {
+  AGENT_TERMINAL_ACTIVE_CONTEXT,
+  AgentTerminalTarget,
+  executeProjectCommandFlow,
+  RUN_PROJECT_COMMAND_ID,
+} from './projectCommands';
 import { KeeraState } from './state';
 import { KeeraTerminalManager } from './terminalBridge';
 import { AgentType, TaskComplexity, TaskStatus } from './types';
@@ -146,6 +152,16 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   const stateSub = state.onDidChange(updateChrome);
+
+  const updateAgentTerminalContext = () => {
+    void vscode.commands.executeCommand(
+      'setContext',
+      AGENT_TERMINAL_ACTIVE_CONTEXT,
+      Boolean(terminalManager.getActiveAgentSession()),
+    );
+  };
+  const activeTerminalSub = vscode.window.onDidChangeActiveTerminal(updateAgentTerminalContext);
+  const terminalSessionsSub = terminalManager.onDidChangeSessions(updateAgentTerminalContext);
 
   let pollTimer: NodeJS.Timeout | undefined;
   const startPolling = () => {
@@ -402,6 +418,55 @@ export function activate(context: vscode.ExtensionContext): void {
         showInfo: (message) => {
           vscode.window.showInformationMessage(message);
         },
+      });
+    }),
+
+    vscode.commands.registerCommand(RUN_PROJECT_COMMAND_ID, async (arg?: AgentNode | vscode.Terminal) => {
+      const explicitTarget: AgentTerminalTarget | undefined =
+        arg instanceof AgentNode
+          ? { project: arg.project, agent: arg.agent }
+          : undefined;
+      const terminalArg = arg instanceof AgentNode ? undefined : arg;
+      const activeTerminalTarget =
+        terminalManager.getAgentSessionForTerminal(terminalArg) ??
+        terminalManager.getActiveAgentSession();
+
+      await executeProjectCommandFlow({
+        explicitTarget,
+        activeTerminalTarget,
+        openAgentIds: terminalManager.getOpenAgentIds(),
+        getAvailableTargets: () => {
+          const targets: AgentTerminalTarget[] = [];
+          for (const project of state.projects) {
+            for (const agent of state.agentsByProject.get(project.id) ?? []) {
+              targets.push({ project, agent });
+            }
+          }
+          return targets;
+        },
+        pickTarget: (items) =>
+          vscode.window.showQuickPick(items, {
+            title: 'Run Keera Project Command',
+            placeHolder: 'Select an agent terminal to run a project command in',
+          }),
+        listCommands: (projectId) => client.listCommands(projectId),
+        pickCommand: (items, target) =>
+          vscode.window.showQuickPick(items, {
+            title: `Project Commands — ${target.agent.name} (${target.project.name})`,
+            placeHolder: `Select a command to run in ${target.agent.name}'s terminal`,
+            matchOnDescription: true,
+            matchOnDetail: true,
+          }),
+        runInAgentTerminal: (target, payload) => {
+          terminalManager.runCommandInAgentTerminal(target.project, target.agent, payload);
+        },
+        showInfo: (message) => {
+          vscode.window.showInformationMessage(message);
+        },
+        showWarning: (message) => {
+          vscode.window.showWarningMessage(message);
+        },
+        showError,
       });
     }),
 
@@ -703,6 +768,8 @@ export function activate(context: vscode.ExtensionContext): void {
     worktreesView,
     statusBar,
     stateSub,
+    activeTerminalSub,
+    terminalSessionsSub,
     configSub,
     gitContentChanged,
     gitContentProviderSub,
@@ -716,6 +783,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
   warnIfInsecureRemoteUrl(config.serverUrl);
   updateChrome();
+  updateAgentTerminalContext();
   startPolling();
   void state.refresh();
 }

@@ -1,13 +1,13 @@
 import * as vscode from 'vscode';
 import WebSocket, { RawData } from 'ws';
 import { buildWebSocketUrl } from './config';
+import { AgentTerminalTarget } from './projectCommands';
 import { KeeraAgent, KeeraProject } from './types';
 
 interface ManagedSession {
   terminal: vscode.Terminal;
   pty: KeeraPseudoterminal;
-  project?: KeeraProject;
-  agent?: KeeraAgent;
+  agentTarget?: AgentTerminalTarget;
   lastActiveSeq: number;
 }
 
@@ -230,8 +230,7 @@ export class KeeraTerminalManager implements vscode.Disposable {
     const key = `agent:${agent.id}`;
     const existing = this.sessions.get(key);
     if (existing) {
-      existing.project = project;
-      existing.agent = agent;
+      existing.agentTarget = { project, agent };
       existing.lastActiveSeq = ++this.activeSequence;
       existing.terminal.show();
       return;
@@ -254,8 +253,7 @@ export class KeeraTerminalManager implements vscode.Disposable {
     this.sessions.set(key, {
       terminal,
       pty,
-      project,
-      agent,
+      agentTarget: { project, agent },
       lastActiveSeq: ++this.activeSequence,
     });
     this.sessionsChangeEmitter.fire();
@@ -293,19 +291,15 @@ export class KeeraTerminalManager implements vscode.Disposable {
     return this.sessions.has('engineering-manager');
   }
 
-  public getTargetAgentSession(): { project: KeeraProject; agent: KeeraAgent } | undefined {
-    const activeTerminal = vscode.window.activeTerminal;
-    if (activeTerminal) {
-      for (const session of this.sessions.values()) {
-        if (session.terminal === activeTerminal && session.project && session.agent) {
-          return { project: session.project, agent: session.agent };
-        }
-      }
+  public getTargetAgentSession(): AgentTerminalTarget | undefined {
+    const activeTarget = this.getActiveAgentSession();
+    if (activeTarget) {
+      return activeTarget;
     }
 
     let best: ManagedSession | undefined;
     for (const session of this.sessions.values()) {
-      if (!session.project || !session.agent) {
+      if (!session.agentTarget) {
         continue;
       }
       if (!best || session.lastActiveSeq > best.lastActiveSeq) {
@@ -313,10 +307,7 @@ export class KeeraTerminalManager implements vscode.Disposable {
       }
     }
 
-    if (best?.project && best.agent) {
-      return { project: best.project, agent: best.agent };
-    }
-    return undefined;
+    return best?.agentTarget;
   }
 
   public sendInputToAgent(agentId: number, data: string): boolean {
@@ -337,6 +328,48 @@ export class KeeraTerminalManager implements vscode.Disposable {
     session.pty.restartCli();
     session.terminal.show();
     return true;
+  }
+
+  public getAgentSessionForTerminal(
+    terminal: vscode.Terminal | undefined,
+  ): AgentTerminalTarget | undefined {
+    if (!terminal) {
+      return undefined;
+    }
+    for (const session of this.sessions.values()) {
+      if (session.terminal === terminal && session.agentTarget) {
+        return session.agentTarget;
+      }
+    }
+    return undefined;
+  }
+
+  public getActiveAgentSession(): AgentTerminalTarget | undefined {
+    return this.getAgentSessionForTerminal(vscode.window.activeTerminal);
+  }
+
+  public getOpenAgentIds(): Set<number> {
+    const ids = new Set<number>();
+    for (const session of this.sessions.values()) {
+      if (session.agentTarget) {
+        ids.add(session.agentTarget.agent.id);
+      }
+    }
+    return ids;
+  }
+
+  public runCommandInAgentTerminal(
+    project: KeeraProject,
+    agent: KeeraAgent,
+    commandPayload: string,
+  ): void {
+    this.openAgentTerminal(project, agent);
+    const session = this.sessions.get(`agent:${agent.id}`);
+    if (!session) {
+      return;
+    }
+    session.pty.sendInput(commandPayload);
+    session.terminal.show();
   }
 
   public dispose(): void {
