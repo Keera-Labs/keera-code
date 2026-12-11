@@ -1392,7 +1392,7 @@ describe('agentWorkspace', () => {
       (c) => c.command === SWITCH_AGENT_WORKSPACE_COMMAND,
     );
     assert.ok(command, 'package.json must declare keera.switchAgentWorkspace command');
-    assert.equal(command.icon, '$(files)');
+    assert.equal(command.icon, '$(arrow-swap)');
 
     const agentMenus = manifest.contributes.menus['view/item/context'].filter(
       (entry) => entry.when === 'view == keera.agentsView && viewItem == keeraAgent',

@@ -47,7 +47,8 @@
       "keera": [
         {
           "id": "keera.engineeringManagerView",
-          "name": "Engineering Manager"
+          "name": "Engineering Manager",
+          "visibility": "collapsed"
         },
         {
           "id": "keera.agentsView",
@@ -55,7 +56,8 @@
         },
         {
           "id": "keera.agentGitChangesView",
-          "name": "Git Changes"
+          "name": "Git Changes",
+          "visibility": "collapsed"
         },
         {
           "id": "keera.inboxView",
@@ -63,11 +65,13 @@
         },
         {
           "id": "keera.tasksView",
-          "name": "Tasks"
+          "name": "Tasks",
+          "visibility": "collapsed"
         },
         {
           "id": "keera.worktreesView",
-          "name": "Worktrees"
+          "name": "Worktrees",
+          "visibility": "collapsed"
         }
       ]
     },
@@ -130,7 +134,7 @@
         "command": "keera.switchAgentWorkspace",
         "title": "Switch Workspace to Agent",
         "category": "Keera",
-        "icon": "$(files)"
+        "icon": "$(arrow-swap)"
       },
       {
         "command": "keera.viewAgentGitChanges",
