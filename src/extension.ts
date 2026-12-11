@@ -404,17 +404,6 @@ export function activate(context: vscode.ExtensionContext): void {
       await pickAndOpenAgentTerminal(state, terminalManager);
     }),
 
-    vscode.commands.registerCommand('keera.browseAgentFiles', async (node?: AgentNode) => {
-      if (!node?.project || !node?.agent) {
-        return;
-      }
-      try {
-        await agentsView.reveal(node, { expand: true, select: true, focus: true });
-      } catch (error) {
-        showError('Failed to open agent files', error);
-      }
-    }),
-
     vscode.commands.registerCommand(SWITCH_AGENT_WORKSPACE_COMMAND, async (node?: AgentNode) => {
       if (node?.project && node?.agent) {
         await switchAgentWorkspace(node.project, node.agent);
