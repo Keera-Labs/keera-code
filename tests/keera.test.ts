@@ -84,6 +84,20 @@ import {
   mergeProjectVisibility,
 } from '../src/projectFilter';
 import {
+  buildSettingsHtml,
+  escapeHtml,
+  ExtensionPackageManifest,
+  extractKeeraSettings,
+  extractKeeraShortcuts,
+  formatKeybindingParts,
+  generateNonce,
+  humanizeCamelCase,
+  OPEN_SETTINGS_COMMAND,
+  resolvePlatformKeybinding,
+  serializeJsonForHtmlScript,
+  validateSettingValue,
+} from '../src/settings';
+import {
   KeeraAgent,
   KeeraCommand,
   KeeraProject,
@@ -2667,6 +2681,243 @@ describe('projectCommands', () => {
     assert.ok(
       agentContextEntries.some((entry) => entry.command === RUN_PROJECT_COMMAND_ID),
       'keeraAgent context menu must expose keera.runProjectCommand',
+    );
+  });
+});
+
+describe('settings', () => {
+  it('extracts commands, activitybar focus command, and platform-specific keybindings from manifest', () => {
+    const manifestPath = path.resolve(process.cwd(), 'package.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as ExtensionPackageManifest;
+
+    const macShortcuts = extractKeeraShortcuts(manifest, 'darwin');
+    const winShortcuts = extractKeeraShortcuts(manifest, 'win32');
+
+    const macSidebar = macShortcuts.find((s) => s.command === 'workbench.view.extension.keera');
+    assert.ok(macSidebar, 'should include workbench.view.extension.keera from viewsContainers');
+    assert.equal(macSidebar.keybinding, 'ctrl+shift+k');
+    assert.deepEqual(macSidebar.keyParts, ['Ctrl', 'Shift', 'K']);
+
+    const winSidebar = winShortcuts.find((s) => s.command === 'workbench.view.extension.keera');
+    assert.ok(winSidebar);
+    assert.equal(winSidebar.keybinding, 'ctrl+shift+alt+k');
+    assert.deepEqual(winSidebar.keyParts, ['Ctrl', 'Shift', 'Alt', 'K']);
+
+    assert.ok(
+      macShortcuts.some((s) => s.command === 'keera.openSettings'),
+      'should include keera.openSettings',
+    );
+    assert.ok(
+      macShortcuts.some((s) => s.command === 'keera.runProjectCommand'),
+      'should include keera.runProjectCommand',
+    );
+    assert.ok(
+      macShortcuts.some((s) => s.command === 'keera.viewAgentGitChanges'),
+      'should include keera.viewAgentGitChanges',
+    );
+    assert.ok(
+      macShortcuts.some((s) => s.command === 'keera.switchAgentWorkspace'),
+      'should include keera.switchAgentWorkspace',
+    );
+    assert.ok(
+      macShortcuts.some((s) => s.command === 'keera.openEngineeringManager'),
+      'should include keera.openEngineeringManager',
+    );
+
+    const macRef = macShortcuts.find((s) => s.command === 'keera.referenceSelectionInAgent');
+    assert.ok(macRef);
+    assert.equal(macRef.keybinding, 'cmd+alt+k');
+    assert.deepEqual(macRef.keyParts, ['Cmd', 'Option', 'K']);
+    assert.equal(macRef.when, 'editorTextFocus');
+
+    const winRef = winShortcuts.find((s) => s.command === 'keera.referenceSelectionInAgent');
+    assert.ok(winRef);
+    assert.equal(winRef.keybinding, 'ctrl+alt+k');
+    assert.deepEqual(winRef.keyParts, ['Ctrl', 'Alt', 'K']);
+
+    assert.equal(macShortcuts[0].keybinding !== null, true, 'assigned shortcuts should sort first');
+  });
+
+  it('resolves platform keybindings and formats chords cleanly', () => {
+    const binding = {
+      command: 'keera.test',
+      key: 'ctrl+k ctrl+s',
+      mac: 'cmd+k cmd+s',
+      win: 'ctrl+alt+s',
+      linux: 'ctrl+shift+s',
+    };
+
+    assert.equal(resolvePlatformKeybinding(binding, 'darwin'), 'cmd+k cmd+s');
+    assert.equal(resolvePlatformKeybinding(binding, 'win32'), 'ctrl+alt+s');
+    assert.equal(resolvePlatformKeybinding(binding, 'linux'), 'ctrl+shift+s');
+    assert.deepEqual(formatKeybindingParts('cmd+k cmd+s', 'darwin'), [
+      'Cmd',
+      'K',
+      'then',
+      'Cmd',
+      'S',
+    ]);
+  });
+
+  it('extracts keera.* extension settings and detects modified values', () => {
+    const manifestPath = path.resolve(process.cwd(), 'package.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as ExtensionPackageManifest;
+
+    const settings = extractKeeraSettings(manifest, (shortKey, defaultValue) => {
+      if (shortKey === 'serverUrl') {
+        return 'http://127.0.0.1:5050';
+      }
+      return defaultValue;
+    });
+
+    const serverUrl = settings.find((s) => s.fullKey === 'keera.serverUrl');
+    assert.ok(serverUrl);
+    assert.equal(serverUrl.label, 'Server URL');
+    assert.equal(serverUrl.inputType, 'string');
+    assert.equal(serverUrl.value, 'http://127.0.0.1:5050');
+    assert.equal(serverUrl.defaultValue, 'http://127.0.0.1:4545');
+    assert.equal(serverUrl.isModified, true);
+
+    const pollInterval = settings.find((s) => s.fullKey === 'keera.pollIntervalMs');
+    assert.ok(pollInterval);
+    assert.equal(pollInterval.label, 'Poll Interval (ms)');
+    assert.equal(pollInterval.inputType, 'number');
+    assert.equal(pollInterval.minimum, 2000);
+    assert.equal(pollInterval.maximum, 60000);
+    assert.equal(pollInterval.isModified, false);
+  });
+
+  it('validates setting updates for URLs, numbers, booleans, and enums', () => {
+    assert.deepEqual(
+      validateSettingValue('keera.serverUrl', { type: 'string' }, 'http://127.0.0.1:4545/'),
+      { ok: true, value: 'http://127.0.0.1:4545' },
+    );
+
+    const badScheme = validateSettingValue(
+      'keera.serverUrl',
+      { type: 'string' },
+      'javascript:alert(1)',
+    );
+    assert.equal(badScheme.ok, false);
+
+    assert.deepEqual(
+      validateSettingValue(
+        'keera.pollIntervalMs',
+        { type: 'number', minimum: 2000, maximum: 60000 },
+        5000,
+      ),
+      { ok: true, value: 5000 },
+    );
+    assert.equal(
+      validateSettingValue(
+        'keera.pollIntervalMs',
+        { type: 'number', minimum: 2000, maximum: 60000 },
+        500,
+      ).ok,
+      false,
+    );
+    assert.equal(
+      validateSettingValue(
+        'keera.pollIntervalMs',
+        { type: 'number', minimum: 2000, maximum: 60000 },
+        120000,
+      ).ok,
+      false,
+    );
+    assert.deepEqual(
+      validateSettingValue('keera.enableFeature', { type: 'boolean' }, true),
+      { ok: true, value: true },
+    );
+    assert.equal(
+      validateSettingValue('keera.mode', { type: 'string', enum: ['fast', 'full'] }, 'invalid').ok,
+      false,
+    );
+    assert.equal(humanizeCamelCase('agentCliId'), 'Agent CLI ID');
+  });
+
+  it('escapes HTML, guards JSON script payloads, and renders strict CSP with nonce', () => {
+    assert.equal(
+      escapeHtml(`<script>alert("x" & 'y')</script>`),
+      '&lt;script&gt;alert(&quot;x&quot; &amp; &#39;y&#39;)&lt;/script&gt;',
+    );
+
+    const serialized = serializeJsonForHtmlScript({ payload: '</script><img onerror=alert(1)>' });
+    assert.equal(serialized.includes('</script>'), false);
+    assert.equal(serialized.includes('\\u003c/script\\u003e'), true);
+
+    const nonceA = generateNonce();
+    const nonceB = generateNonce();
+    assert.ok(nonceA.length >= 16);
+    assert.notEqual(nonceA, nonceB);
+
+    const html = buildSettingsHtml(
+      {
+        extensionVersion: '0.1.0<script>',
+        extensionId: 'keera.keera-vscode',
+        shortcuts: [
+          {
+            command: 'keera.test',
+            title: 'Test <b>Command</b>',
+            category: 'Keera',
+            keybinding: 'cmd+alt+k',
+            keyParts: ['Cmd', 'Option', 'K'],
+            when: 'editorTextFocus',
+          },
+        ],
+        settings: [
+          {
+            fullKey: 'keera.serverUrl',
+            shortKey: 'serverUrl',
+            label: 'Server URL',
+            description: 'Base URL',
+            inputType: 'string',
+            value: 'http://127.0.0.1:4545',
+            defaultValue: 'http://127.0.0.1:4545',
+            isModified: false,
+          },
+        ],
+      },
+      'vscode-webview://test-origin',
+      nonceA,
+    );
+
+    assert.ok(
+      html.includes(
+        `default-src &#39;none&#39;; style-src vscode-webview://test-origin &#39;nonce-${nonceA}&#39;; script-src &#39;nonce-${nonceA}&#39;`,
+      ),
+      'CSP meta tag must enforce strict nonce-based policy',
+    );
+    assert.equal(html.includes('unsafe-inline'), false);
+    assert.equal(html.includes('unsafe-eval'), false);
+    assert.equal(html.includes('innerHTML'), false);
+    assert.equal(html.includes('0.1.0<script>'), false);
+    assert.ok(html.includes('v0.1.0&lt;script&gt;'));
+    assert.ok(html.includes('var(--vscode-editor-background)'));
+  });
+
+  it('registers keera.openSettings command with settings-gear icon and sidebar header menus in package.json', () => {
+    const manifestPath = path.resolve(process.cwd(), 'package.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+      contributes: {
+        commands: Array<{ command: string; title: string; category?: string; icon?: string }>;
+        menus: {
+          'view/title': Array<{ command: string; when: string; group: string }>;
+        };
+      };
+    };
+
+    const cmd = manifest.contributes.commands.find((c) => c.command === OPEN_SETTINGS_COMMAND);
+    assert.ok(cmd, 'package.json must declare keera.openSettings');
+    assert.equal(cmd.title, 'Open Settings');
+    assert.equal(cmd.category, 'Keera');
+    assert.equal(cmd.icon, '$(settings-gear)');
+
+    const viewTitleEntries = manifest.contributes.menus['view/title'].filter(
+      (entry) => entry.command === OPEN_SETTINGS_COMMAND,
+    );
+    assert.ok(
+      viewTitleEntries.some((entry) => entry.when.includes('keera.agentsView')),
+      'view/title must expose keera.openSettings on keera.agentsView',
     );
   });
 });

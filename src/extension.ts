@@ -48,6 +48,8 @@ import {
   executeProjectCommandFlow,
   RUN_PROJECT_COMMAND_ID,
 } from './projectCommands';
+import { OPEN_SETTINGS_COMMAND } from './settings';
+import { KeeraSettingsPanel } from './settingsPanel';
 import { KeeraState } from './state';
 import { KeeraTerminalManager } from './terminalBridge';
 import { AgentType, KeeraAgent, KeeraProject, TaskComplexity, TaskStatus } from './types';
@@ -98,6 +100,7 @@ export function activate(context: vscode.ExtensionContext): void {
   let config = safeReadConfig();
   const client = new KeeraClient(config.serverUrl);
   const state = new KeeraState(client);
+  const settingsPanel = new KeeraSettingsPanel();
   const terminalManager = new KeeraTerminalManager(
     () => client.getServerUrl(),
     () => {
@@ -928,10 +931,15 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('keera.configureServer', async () => {
       await vscode.commands.executeCommand('workbench.action.openSettings', 'keera.serverUrl');
     }),
+
+    vscode.commands.registerCommand(OPEN_SETTINGS_COMMAND, () => {
+      settingsPanel.open(context);
+    }),
   ];
 
   context.subscriptions.push(
     state,
+    settingsPanel,
     terminalManager,
     engineeringManagerProvider,
     agentsProvider,

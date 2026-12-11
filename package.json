@@ -240,6 +240,12 @@
         "title": "Configure Server URL",
         "category": "Keera",
         "icon": "$(gear)"
+      },
+      {
+        "command": "keera.openSettings",
+        "title": "Open Settings",
+        "category": "Keera",
+        "icon": "$(settings-gear)"
       }
     ],
     "menus": {
@@ -255,6 +261,11 @@
           "command": "keera.openEngineeringManager",
           "when": "view == keera.engineeringManagerView",
           "group": "navigation@1"
+        },
+        {
+          "command": "keera.openSettings",
+          "when": "view == keera.engineeringManagerView",
+          "group": "navigation@2"
         },
         {
           "command": "keera.searchProjects",
@@ -280,6 +291,11 @@
           "command": "keera.refresh",
           "when": "view == keera.agentsView || view == keera.inboxView || view == keera.tasksView || view == keera.worktreesView",
           "group": "navigation@5"
+        },
+        {
+          "command": "keera.openSettings",
+          "when": "view == keera.agentsView",
+          "group": "navigation@6"
         },
         {
           "command": "keera.selectProject",
