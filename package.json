@@ -4,6 +4,7 @@
   "description": "VS Code client for Keera — orchestrate AI coding agents, attach live PTY terminals, answer Inbox prompts, and manage tasks and worktrees.",
   "version": "0.1.0",
   "publisher": "keera",
+  "license": "MIT",
   "engines": {
     "vscode": "^1.85.0"
   },
@@ -58,6 +59,10 @@
         {
           "id": "keera.agentsView",
           "name": "Projects & Agents"
+        },
+        {
+          "id": "keera.agentGitChangesView",
+          "name": "Git Changes"
         },
         {
           "id": "keera.inboxView",
@@ -145,6 +150,24 @@
         "title": "Git Changes",
         "category": "Keera",
         "icon": "$(git-compare)"
+      },
+      {
+        "command": "keera.commitAgentGitChanges",
+        "title": "Commit",
+        "category": "Keera",
+        "icon": "$(check)"
+      },
+      {
+        "command": "keera.openAllAgentGitDiffs",
+        "title": "Open All Diffs",
+        "category": "Keera",
+        "icon": "$(diff-multiple)"
+      },
+      {
+        "command": "keera.refreshAgentGitChanges",
+        "title": "Refresh Git Changes",
+        "category": "Keera",
+        "icon": "$(refresh)"
       },
       {
         "command": "keera.openAgentFolder",
@@ -283,6 +306,21 @@
           "command": "keera.createTask",
           "when": "view == keera.tasksView",
           "group": "navigation@2"
+        },
+        {
+          "command": "keera.commitAgentGitChanges",
+          "when": "view == keera.agentGitChangesView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "keera.openAllAgentGitDiffs",
+          "when": "view == keera.agentGitChangesView",
+          "group": "navigation@2"
+        },
+        {
+          "command": "keera.refreshAgentGitChanges",
+          "when": "view == keera.agentGitChangesView",
+          "group": "navigation@3"
         }
       ],
       "view/item/context": [
@@ -418,6 +456,11 @@
       ]
     },
     "keybindings": [
+      {
+        "command": "workbench.view.extension.keera",
+        "key": "ctrl+shift+alt+k",
+        "mac": "ctrl+shift+k"
+      },
       {
         "command": "keera.referenceSelectionInAgent",
         "key": "ctrl+alt+k",
