@@ -51,6 +51,7 @@ import {
 } from './projectCommands';
 import { OPEN_SETTINGS_COMMAND } from './settings';
 import { KeeraSettingsPanel } from './settingsPanel';
+import { SidebarSocket } from './sidebarSocket';
 import { KeeraState } from './state';
 import { KeeraTerminalManager } from './terminalBridge';
 import { AgentType, KeeraAgent, KeeraProject, TaskComplexity, TaskStatus } from './types';
@@ -215,22 +216,24 @@ export function activate(context: vscode.ExtensionContext): void {
   const activeTerminalSub = vscode.window.onDidChangeActiveTerminal(updateAgentTerminalContext);
   const terminalSessionsSub = terminalManager.onDidChangeSessions(updateAgentTerminalContext);
 
-  let pollTimer: NodeJS.Timeout | undefined;
-  const startPolling = () => {
-    if (pollTimer) {
-      clearInterval(pollTimer);
-    }
-    pollTimer = setInterval(() => {
+  const sidebarSocket = new SidebarSocket(() => client.getServerUrl(), {
+    onChanges: (changes) => {
+      void state.applySidebarChanges(changes);
+    },
+    onConnected: () => {
       void state.refresh();
-    }, config.pollIntervalMs);
-  };
+    },
+    onDisconnected: (reason) => {
+      state.markLiveUpdatesDisconnected(reason);
+    },
+  });
 
   const configSub = vscode.workspace.onDidChangeConfiguration((event) => {
     if (event.affectsConfiguration('keera')) {
       config = safeReadConfig();
       client.setServerUrl(config.serverUrl);
       warnIfInsecureRemoteUrl(config.serverUrl);
-      startPolling();
+      sidebarSocket.restart();
       void state.refresh();
     }
   });
@@ -298,6 +301,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
   const commands: vscode.Disposable[] = [
     vscode.commands.registerCommand('keera.refresh', async () => {
+      sidebarSocket.reconnectNow();
       await state.refresh();
     }),
 
@@ -959,17 +963,13 @@ export function activate(context: vscode.ExtensionContext): void {
     gitContentChanged,
     gitContentProviderSub,
     ...commands,
-    new vscode.Disposable(() => {
-      if (pollTimer) {
-        clearInterval(pollTimer);
-      }
-    }),
+    new vscode.Disposable(() => sidebarSocket.dispose()),
   );
 
   warnIfInsecureRemoteUrl(config.serverUrl);
   updateChrome();
   updateAgentTerminalContext();
-  startPolling();
+  sidebarSocket.start();
   void state.refresh();
 }
 
@@ -982,7 +982,7 @@ function safeReadConfig() {
     return getKeeraConfig();
   } catch (error) {
     showError('Invalid Keera configuration, falling back to default', error);
-    return { serverUrl: 'http://127.0.0.1:4545', pollIntervalMs: 5000 };
+    return { serverUrl: 'http://127.0.0.1:4545' };
   }
 }
 

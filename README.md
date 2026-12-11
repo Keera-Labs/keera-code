@@ -10,11 +10,11 @@ A native VS Code client for **Keera** — orchestrate teams of AI coding agents 
 - **Tasks** — view, create, update status, and delete tasks on the active project.
 - **Worktrees** — inspect agent git worktrees and open any worktree in a new VS Code window.
 - **Status Bar** — live connection status, running agent count, and pending inbox count.
+- **Live updates** — the sidebar subscribes to Keera's broadcasting WebSocket (`/app/local`, channels `sidebar-agents`, `sidebar-inbox`, `sidebar-tasks`, `sidebar-projects`) instead of polling, reconnects with exponential backoff, and refetches all state after every reconnect.
 
 ## Settings
 
 - `keera.serverUrl` — Base URL of your local Keera server (default: `http://127.0.0.1:4545`).
-- `keera.pollIntervalMs` — Polling interval in milliseconds (default: `5000`).
 
 ## Development
 

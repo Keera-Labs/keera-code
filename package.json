@@ -31,13 +31,6 @@
           "type": "string",
           "default": "http://127.0.0.1:4545",
           "description": "Base URL of the local Keera server (for example http://127.0.0.1:4545)."
-        },
-        "keera.pollIntervalMs": {
-          "type": "number",
-          "default": 5000,
-          "minimum": 2000,
-          "maximum": 60000,
-          "description": "How often to poll Keera for agent status and inbox updates (in milliseconds)."
         }
       }
     },
