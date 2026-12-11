@@ -52,6 +52,10 @@
     "views": {
       "keera": [
         {
+          "id": "keera.engineeringManagerView",
+          "name": "Engineering Manager"
+        },
+        {
           "id": "keera.agentsView",
           "name": "Projects & Agents"
         },
@@ -194,6 +198,11 @@
     "menus": {
       "view/title": [
         {
+          "command": "keera.openEngineeringManager",
+          "when": "view == keera.engineeringManagerView",
+          "group": "navigation@1"
+        },
+        {
           "command": "keera.searchProjects",
           "when": "view == keera.agentsView",
           "group": "navigation@1"
@@ -230,6 +239,11 @@
         }
       ],
       "view/item/context": [
+        {
+          "command": "keera.openEngineeringManager",
+          "when": "view == keera.engineeringManagerView && viewItem == keeraEngineeringManager",
+          "group": "inline@1"
+        },
         {
           "command": "keera.spawnAgent",
           "when": "view == keera.agentsView && (viewItem == keeraProject || viewItem == keeraHiddenProject)",

@@ -161,6 +161,8 @@ class KeeraPseudoterminal implements vscode.Pseudoterminal {
 
 export class KeeraTerminalManager implements vscode.Disposable {
   private readonly sessions = new Map<string, ManagedSession>();
+  private readonly sessionsChangeEmitter = new vscode.EventEmitter<void>();
+  public readonly onDidChangeSessions: vscode.Event<void> = this.sessionsChangeEmitter.event;
   private readonly closeSubscription: vscode.Disposable;
 
   constructor(
@@ -171,6 +173,7 @@ export class KeeraTerminalManager implements vscode.Disposable {
       for (const [key, session] of this.sessions.entries()) {
         if (session.terminal === closedTerminal) {
           this.sessions.delete(key);
+          this.sessionsChangeEmitter.fire();
           break;
         }
       }
@@ -200,6 +203,7 @@ export class KeeraTerminalManager implements vscode.Disposable {
     });
 
     this.sessions.set(key, { terminal, pty });
+    this.sessionsChangeEmitter.fire();
     terminal.show();
   }
 
@@ -221,7 +225,12 @@ export class KeeraTerminalManager implements vscode.Disposable {
     });
 
     this.sessions.set(key, { terminal, pty });
+    this.sessionsChangeEmitter.fire();
     terminal.show();
+  }
+
+  public isEngineeringManagerOpen(): boolean {
+    return this.sessions.has('engineering-manager');
   }
 
   public restartAgentCli(agentId: number): boolean {
@@ -240,5 +249,6 @@ export class KeeraTerminalManager implements vscode.Disposable {
       session.terminal.dispose();
     }
     this.sessions.clear();
+    this.sessionsChangeEmitter.dispose();
   }
 }
