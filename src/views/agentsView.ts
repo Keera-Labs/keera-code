@@ -1,9 +1,11 @@
 import * as vscode from 'vscode';
+import { AgentFileEntry, listDirectoryEntries } from '../agentFiles';
+import { resolveValidAgentDirectory } from '../agentFolder';
 import { isProjectHidden } from '../projectFilter';
 import { KeeraState } from '../state';
 import { AgentStatus, KeeraAgent, KeeraProject } from '../types';
 
-export type AgentsTreeNode = ProjectNode | AgentNode | MessageNode;
+export type AgentsTreeNode = ProjectNode | AgentNode | AgentFileNode | MessageNode;
 
 export class ProjectNode extends vscode.TreeItem {
   public readonly kind = 'project' as const;
@@ -41,6 +43,7 @@ export class ProjectNode extends vscode.TreeItem {
       parts.push(`${agents.length} agent${agents.length === 1 ? '' : 's'}`);
     }
 
+    this.id = `project:${project.id}`;
     this.description = parts.join(' · ');
     this.tooltip = isHidden
       ? `${project.name} (hidden)\n${project.path}`
@@ -58,10 +61,12 @@ export class AgentNode extends vscode.TreeItem {
   constructor(
     public readonly project: KeeraProject,
     public readonly agent: KeeraAgent,
+    public readonly parent?: ProjectNode,
   ) {
-    super(agent.name, vscode.TreeItemCollapsibleState.None);
+    super(agent.name, vscode.TreeItemCollapsibleState.Collapsed);
 
     const role = agent.agent_type.replace(/_/g, ' ');
+    this.id = `agent:${project.id}:${agent.id}`;
     this.description = `${agent.status} · ${role}`;
     this.tooltip = new vscode.MarkdownString(
       [
@@ -69,7 +74,7 @@ export class AgentNode extends vscode.TreeItem {
         `Status: \`${agent.status}\``,
         `Provider: \`${agent.provider}\` · Model: \`${agent.model || 'default'}\``,
         agent.attention_prompt ? `Attention: ${agent.attention_prompt}` : '',
-        'Click to open terminal · Double-click to open folder in VS Code',
+        'Click to open terminal · Expand to browse files in this window · Double-click to open folder in new window',
       ]
         .filter(Boolean)
         .join('\n\n'),
@@ -84,10 +89,49 @@ export class AgentNode extends vscode.TreeItem {
   }
 }
 
+export class AgentFileNode extends vscode.TreeItem {
+  public readonly kind = 'file' as const;
+
+  constructor(
+    public readonly agent: KeeraAgent,
+    public readonly entry: AgentFileEntry,
+    public readonly parent: AgentNode | AgentFileNode,
+  ) {
+    super(
+      entry.name,
+      entry.isDirectory
+        ? vscode.TreeItemCollapsibleState.Collapsed
+        : vscode.TreeItemCollapsibleState.None,
+    );
+
+    const uri = vscode.Uri.file(entry.path);
+    this.id = `agentFile:${agent.id}:${entry.path}`;
+    this.resourceUri = uri;
+    this.iconPath = entry.isDirectory
+      ? vscode.ThemeIcon.Folder
+      : vscode.ThemeIcon.File;
+    this.tooltip = entry.path;
+    this.contextValue = entry.isDirectory ? 'keeraAgentFolder' : 'keeraAgentFile';
+
+    if (!entry.isDirectory) {
+      this.command = {
+        command: 'vscode.open',
+        title: 'Open File',
+        arguments: [uri],
+      };
+    }
+  }
+}
+
 class MessageNode extends vscode.TreeItem {
   public readonly kind = 'message' as const;
 
-  constructor(label: string, icon: string, command?: vscode.Command) {
+  constructor(
+    label: string,
+    icon: string,
+    command?: vscode.Command,
+    public readonly parent?: AgentsTreeNode,
+  ) {
     super(label, vscode.TreeItemCollapsibleState.None);
     this.iconPath = new vscode.ThemeIcon(icon);
     this.command = command;
@@ -120,7 +164,14 @@ export class AgentsTreeProvider implements vscode.TreeDataProvider<AgentsTreeNod
     return element;
   }
 
-  public getChildren(element?: AgentsTreeNode): AgentsTreeNode[] {
+  public getParent(element: AgentsTreeNode): AgentsTreeNode | undefined {
+    if (element.kind === 'project') {
+      return undefined;
+    }
+    return element.parent;
+  }
+
+  public async getChildren(element?: AgentsTreeNode): Promise<AgentsTreeNode[]> {
     if (!this.state.connected) {
       return [
         new MessageNode(
@@ -171,17 +222,58 @@ export class AgentsTreeProvider implements vscode.TreeDataProvider<AgentsTreeNod
       const agents = this.state.agentsByProject.get(element.project.id) ?? [];
       if (agents.length === 0) {
         return [
-          new MessageNode('No agents — click + to spawn one', 'add', {
-            command: 'keera.spawnAgent',
-            title: 'Spawn Agent',
-            arguments: [element],
-          }),
+          new MessageNode(
+            'No agents — click + to spawn one',
+            'add',
+            {
+              command: 'keera.spawnAgent',
+              title: 'Spawn Agent',
+              arguments: [element],
+            },
+            element,
+          ),
         ];
       }
-      return agents.map((agent) => new AgentNode(element.project, agent));
+      return agents.map((agent) => new AgentNode(element.project, agent, element));
+    }
+
+    if (element.kind === 'agent') {
+      const resolved = await resolveValidAgentDirectory({
+        agent: element.agent,
+        project: element.project,
+        getWorktrees: () => {
+          const cached = this.state.worktreesByProject.get(element.project.id);
+          return cached ?? this.state.getWorktreesForProject(element.project.id);
+        },
+      });
+      if (!resolved.ok) {
+        return [new MessageNode(resolved.error, 'warning', undefined, element)];
+      }
+      return this.readDirectoryNodes(resolved.path, element.agent, element, 'Empty directory');
+    }
+
+    if (element.kind === 'file' && element.entry.isDirectory) {
+      return this.readDirectoryNodes(element.entry.path, element.agent, element, 'Empty folder');
     }
 
     return [];
+  }
+
+  private async readDirectoryNodes(
+    dirPath: string,
+    agent: KeeraAgent,
+    parent: AgentNode | AgentFileNode,
+    emptyLabel: string,
+  ): Promise<AgentsTreeNode[]> {
+    try {
+      const entries = await listDirectoryEntries(dirPath);
+      if (entries.length === 0) {
+        return [new MessageNode(emptyLabel, 'info', undefined, parent)];
+      }
+      return entries.map((entry) => new AgentFileNode(agent, entry, parent));
+    } catch {
+      return [new MessageNode('Unable to read directory', 'warning', undefined, parent)];
+    }
   }
 
   public dispose(): void {

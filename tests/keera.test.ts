@@ -1,11 +1,18 @@
 import assert from 'node:assert/strict';
+import * as fs from 'node:fs';
 import http from 'node:http';
+import * as os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import {
+  confirmAndDeleteAgent,
+  listDirectoryEntries,
+} from '../src/agentFiles';
 import {
   AgentClickHandler,
   openAgentDirectory,
   resolveAgentDirectory,
+  resolveValidAgentDirectory,
 } from '../src/agentFolder';
 import { KeeraApiError, KeeraClient } from '../src/keeraClient';
 import {
@@ -254,9 +261,11 @@ describe('KeeraClient', () => {
   let baseUrl: string;
   let client: KeeraClient;
   let visibilityUpdates: Array<{ projectId: number; hidden: boolean }> = [];
+  let deletedAgentIds: number[] = [];
 
   before(async () => {
     visibilityUpdates = [];
+    deletedAgentIds = [];
     server = http.createServer((req, res) => {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1');
 
@@ -389,6 +398,13 @@ describe('KeeraClient', () => {
         return;
       }
 
+      if (req.method === 'DELETE' && url.pathname === '/api/agents/42') {
+        deletedAgentIds.push(42);
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+
       res.writeHead(404, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Not found' }));
     });
@@ -448,6 +464,17 @@ describe('KeeraClient', () => {
 
   it('handles 204 No Content on DELETE', async () => {
     await assert.doesNotReject(() => client.deleteTask(99));
+  });
+
+  it('deletes an agent via DELETE /api/agents/:id and surfaces errors', async () => {
+    await assert.doesNotReject(() => client.deleteAgent(42));
+    assert.deepEqual(deletedAgentIds, [42]);
+
+    await assert.rejects(
+      () => client.deleteAgent(999),
+      (err: unknown) =>
+        err instanceof KeeraApiError && err.status === 404 && err.message === 'Not found',
+    );
   });
 
   it('throws KeeraApiError with server error message on 404', async () => {
@@ -711,5 +738,194 @@ describe('agentFolder', () => {
       'single:2',
       'single:2',
     ]);
+  });
+});
+
+describe('agentFiles', () => {
+  it('lists directories before files, sorted naturally and filtering ignored entries', async () => {
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'keera-agent-files-'));
+    try {
+      await fs.promises.mkdir(path.join(tmpRoot, '.git'));
+      await fs.promises.mkdir(path.join(tmpRoot, 'src'));
+      await fs.promises.mkdir(path.join(tmpRoot, 'Docs'));
+      await fs.promises.mkdir(path.join(tmpRoot, 'node_modules'));
+      await fs.promises.writeFile(path.join(tmpRoot, '.DS_Store'), '');
+      await fs.promises.writeFile(path.join(tmpRoot, '.env'), 'PORT=4545\n');
+      await fs.promises.writeFile(path.join(tmpRoot, 'README.md'), '# hello\n');
+      await fs.promises.writeFile(path.join(tmpRoot, 'file10.ts'), '');
+      await fs.promises.writeFile(path.join(tmpRoot, 'file2.ts'), '');
+
+      const entries = await listDirectoryEntries(tmpRoot);
+      assert.deepEqual(
+        entries.map((entry) => ({ name: entry.name, isDirectory: entry.isDirectory })),
+        [
+          { name: 'Docs', isDirectory: true },
+          { name: 'node_modules', isDirectory: true },
+          { name: 'src', isDirectory: true },
+          { name: '.env', isDirectory: false },
+          { name: 'file2.ts', isDirectory: false },
+          { name: 'file10.ts', isDirectory: false },
+          { name: 'README.md', isDirectory: false },
+        ],
+      );
+      assert.equal(entries[0].path, path.join(tmpRoot, 'Docs'));
+    } finally {
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('handles directory symlinks, broken symlinks, and empty directories cleanly', async () => {
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'keera-agent-symlinks-'));
+    try {
+      const targetDir = path.join(tmpRoot, 'real-dir');
+      await fs.promises.mkdir(targetDir);
+      await fs.promises.symlink(targetDir, path.join(tmpRoot, 'link-dir'));
+      await fs.promises.symlink(path.join(tmpRoot, 'does-not-exist'), path.join(tmpRoot, 'broken-link'));
+
+      const entries = await listDirectoryEntries(tmpRoot);
+      assert.deepEqual(
+        entries.map((entry) => ({ name: entry.name, isDirectory: entry.isDirectory })),
+        [
+          { name: 'link-dir', isDirectory: true },
+          { name: 'real-dir', isDirectory: true },
+          { name: 'broken-link', isDirectory: false },
+        ],
+      );
+
+      const emptyEntries = await listDirectoryEntries(targetDir);
+      assert.deepEqual(emptyEntries, []);
+    } finally {
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('resolves valid agent directories and reports missing directories', async () => {
+    const validPath = path.resolve('/workspace/repo/.claude/worktrees/agent-42');
+    const okResult = await resolveValidAgentDirectory({
+      agent: { id: 42, name: 'Engineer', use_worktree: true, worktree_branch: null, working_directory: null },
+      project: { path: '/workspace/repo' },
+      getWorktrees: () => [
+        {
+          path: validPath,
+          branch: 'worktree-agent-42',
+          head: 'abc',
+          detached: false,
+          is_main: false,
+          is_current: false,
+          locked: false,
+          prunable: false,
+          agent_id: 42,
+          agent_name: 'Engineer',
+        },
+      ],
+      isDirectory: (candidate) => candidate === validPath,
+    });
+    assert.deepEqual(okResult, { ok: true, path: validPath, source: 'worktree' });
+
+    const missingResult = await resolveValidAgentDirectory({
+      agent: { id: 42, name: 'Engineer', use_worktree: true, worktree_branch: null, working_directory: null },
+      project: { path: '/workspace/repo' },
+      getWorktrees: () => [],
+      isDirectory: () => false,
+    });
+    assert.equal(missingResult.ok, false);
+    if (!missingResult.ok) {
+      assert.match(missingResult.error, /Project directory does not exist on disk/);
+    }
+  });
+
+  it('cancels cleanly, deletes and refreshes on confirmation, and surfaces API errors', async () => {
+    const deleted: number[] = [];
+    let refreshed = 0;
+    const errors: Array<{ prefix: string; error: unknown }> = [];
+
+    const cancelled = await confirmAndDeleteAgent({
+      agent: { id: 7, name: 'Backend' },
+      project: { name: 'Keera' },
+      confirm: async (msg) => {
+        assert.equal(msg, 'Delete agent "Backend" from Keera?');
+        return false;
+      },
+      deleteAgent: async (id) => {
+        deleted.push(id);
+      },
+      refresh: async () => {
+        refreshed += 1;
+      },
+      showError: (prefix, error) => {
+        errors.push({ prefix, error });
+      },
+    });
+    assert.equal(cancelled, false);
+    assert.deepEqual(deleted, []);
+    assert.equal(refreshed, 0);
+    assert.deepEqual(errors, []);
+
+    const confirmed = await confirmAndDeleteAgent({
+      agent: { id: 7, name: 'Backend' },
+      project: { name: 'Keera' },
+      confirm: async () => true,
+      deleteAgent: async (id) => {
+        deleted.push(id);
+      },
+      refresh: async () => {
+        refreshed += 1;
+      },
+      showError: (prefix, error) => {
+        errors.push({ prefix, error });
+      },
+    });
+    assert.equal(confirmed, true);
+    assert.deepEqual(deleted, [7]);
+    assert.equal(refreshed, 1);
+    assert.deepEqual(errors, []);
+
+    const apiError = new KeeraApiError('Agent not found', 404);
+    const failed = await confirmAndDeleteAgent({
+      agent: { id: 8, name: 'Ghost' },
+      project: { name: 'Keera' },
+      confirm: async () => true,
+      deleteAgent: async () => {
+        throw apiError;
+      },
+      refresh: async () => {
+        refreshed += 1;
+      },
+      showError: (prefix, error) => {
+        errors.push({ prefix, error });
+      },
+    });
+    assert.equal(failed, false);
+    assert.equal(refreshed, 1);
+    assert.deepEqual(errors, [{ prefix: 'Failed to delete agent', error: apiError }]);
+  });
+
+  it('registers inline browse-files, open-folder, and delete actions on keeraAgent in package.json', () => {
+    const manifestPath = path.resolve(process.cwd(), 'package.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+      contributes: {
+        commands: Array<{ command: string; icon?: string }>;
+        menus: {
+          'view/item/context': Array<{ command: string; when: string; group: string }>;
+        };
+      };
+    };
+
+    const commandsById = new Map(manifest.contributes.commands.map((c) => [c.command, c]));
+    assert.equal(commandsById.get('keera.browseAgentFiles')?.icon, '$(files)');
+    assert.equal(commandsById.get('keera.openAgentFolder')?.icon, '$(folder-opened)');
+    assert.equal(commandsById.get('keera.deleteAgent')?.icon, '$(trash)');
+
+    const inlineAgentMenus = manifest.contributes.menus['view/item/context']
+      .filter(
+        (entry) =>
+          entry.when === 'view == keera.agentsView && viewItem == keeraAgent' &&
+          entry.group.startsWith('inline'),
+      )
+      .map((entry) => entry.command);
+
+    assert.ok(inlineAgentMenus.includes('keera.browseAgentFiles'));
+    assert.ok(inlineAgentMenus.includes('keera.openAgentFolder'));
+    assert.ok(inlineAgentMenus.includes('keera.deleteAgent'));
   });
 });
