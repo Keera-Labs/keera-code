@@ -15,21 +15,38 @@ import {
   resolveValidAgentDirectory,
 } from '../src/agentFolder';
 import {
+  AGENT_GIT_CHANGES_VIEW_ID,
+  buildCommitFileDiffDescriptor,
   buildDiffDescriptor,
   buildGitContentUriQuery,
+  buildGitDecorationUriQuery,
   buildMultiDiffTitle,
+  COMMIT_AGENT_GIT_CHANGES_COMMAND,
+  commitWorktreeChanges,
   defaultExecGit,
   DiffEntryDescriptor,
+  formatAgentGitViewDescription,
+  formatCommitDescription,
+  formatCommitRefs,
+  formatFileParentDir,
   formatGitChangeStatusLabel,
+  getGitChangeDecorationSpec,
+  GitCommitEntry,
   GitFileChange,
   iconForGitChangeKind,
+  inspectCommitFiles,
   inspectGitChanges,
+  inspectGitCommits,
+  OPEN_ALL_AGENT_GIT_DIFFS_COMMAND,
   parseGitContentUriQuery,
+  parseGitDecorationUriQuery,
+  parseGitLogOutput,
   parseGitNameStatusZ,
   parseGitStatusPorcelainZ,
   parseGitUntrackedZ,
   presentAgentGitChanges,
   readGitFileAtRef,
+  REFRESH_AGENT_GIT_CHANGES_COMMAND,
   VIEW_AGENT_GIT_CHANGES_COMMAND,
 } from '../src/agentGitChanges';
 import {
@@ -1825,6 +1842,252 @@ describe('agentGitChanges', () => {
       ),
       'keeraAgent context menu must expose Git Changes action',
     );
+  });
+
+  it('parses git log output with refs, parents, and root commits', () => {
+    const raw =
+      'aaaa1111\x1faaaa111\x1fbbbb2222 cccc3333\x1ffeat: add sidebar view\x1fAlice\x1f5 minutes ago\x1fHEAD -> feat/git-view, origin/feat/git-view\x1e\n' +
+      'bbbb2222\x1fbbbb222\x1f\x1fInitial commit\x1fBob\x1f2 days ago\x1fmain\x1e\n';
+
+    const commits = parseGitLogOutput(raw);
+    assert.equal(commits.length, 2);
+    assert.deepEqual(commits[0], {
+      hash: 'aaaa1111',
+      shortHash: 'aaaa111',
+      parentHash: 'bbbb2222',
+      subject: 'feat: add sidebar view',
+      author: 'Alice',
+      relativeDate: '5 minutes ago',
+      refs: ['HEAD -> feat/git-view', 'origin/feat/git-view'],
+    });
+    assert.deepEqual(commits[1], {
+      hash: 'bbbb2222',
+      shortHash: 'bbbb222',
+      parentHash: null,
+      subject: 'Initial commit',
+      author: 'Bob',
+      relativeDate: '2 days ago',
+      refs: ['main'],
+    });
+    assert.deepEqual(parseGitLogOutput(''), []);
+  });
+
+  it('formats view description, file parent paths, commit refs, and decorations', () => {
+    assert.equal(formatAgentGitViewDescription('Engineer', 'feat/git-view'), 'Engineer · feat/git-view');
+    assert.equal(formatAgentGitViewDescription('Engineer', null), 'Engineer');
+
+    assert.equal(formatFileParentDir('src/views/agentGitChangesView.ts'), 'src/views');
+    assert.equal(formatFileParentDir('package.json'), '');
+
+    assert.deepEqual(
+      formatCommitRefs(['HEAD -> feat/git-view', 'origin/feat/git-view', 'origin/HEAD', 'tag: v1']),
+      ['feat/git-view', 'tag: v1'],
+    );
+
+    const commitWithRefs: GitCommitEntry = {
+      hash: 'aaaa1111',
+      shortHash: 'aaaa111',
+      parentHash: 'bbbb2222',
+      subject: 'feat: add sidebar view',
+      author: 'Alice',
+      relativeDate: '5 minutes ago',
+      refs: ['HEAD -> feat/git-view', 'origin/feat/git-view'],
+    };
+    assert.equal(formatCommitDescription(commitWithRefs), '[feat/git-view] aaaa111 · 5 minutes ago');
+    assert.equal(
+      formatCommitDescription({ ...commitWithRefs, refs: [] }),
+      'aaaa111 · 5 minutes ago',
+    );
+
+    assert.equal(getGitChangeDecorationSpec('modified').badge, 'M');
+    assert.equal(getGitChangeDecorationSpec('added').badge, 'A');
+    assert.equal(getGitChangeDecorationSpec('untracked').badge, 'U');
+    assert.equal(getGitChangeDecorationSpec('deleted').badge, 'D');
+    assert.equal(getGitChangeDecorationSpec('renamed').badge, 'R');
+
+    const query = buildGitDecorationUriQuery('modified', 'changes');
+    assert.equal(parseGitDecorationUriQuery(query), 'modified');
+    assert.equal(parseGitDecorationUriQuery('kind=invalid'), null);
+    assert.equal(parseGitDecorationUriQuery(''), null);
+  });
+
+  it('builds commit file diff descriptors for modified, added, deleted, renamed, and root commits', () => {
+    const repoRoot = '/repo/worktree';
+    const commit: GitCommitEntry = {
+      hash: 'aaaa1111',
+      shortHash: 'aaaa111',
+      parentHash: 'bbbb2222',
+      subject: 'feat: update files',
+      author: 'Alice',
+      relativeDate: '5 minutes ago',
+      refs: [],
+    };
+
+    const modified = buildCommitFileDiffDescriptor(
+      { path: 'src/app.ts', kind: 'modified' },
+      commit,
+      repoRoot,
+    );
+    assert.deepEqual(modified.left, {
+      type: 'git',
+      repoRoot,
+      ref: 'bbbb2222',
+      filePath: 'src/app.ts',
+      empty: false,
+    });
+    assert.deepEqual(modified.right, {
+      type: 'git',
+      repoRoot,
+      ref: 'aaaa1111',
+      filePath: 'src/app.ts',
+      empty: false,
+    });
+    assert.equal(modified.title, 'app.ts (aaaa111)');
+
+    const renamed = buildCommitFileDiffDescriptor(
+      { path: 'src/new.ts', originalPath: 'src/old.ts', kind: 'renamed' },
+      commit,
+      repoRoot,
+    );
+    assert.deepEqual(renamed.left, {
+      type: 'git',
+      repoRoot,
+      ref: 'bbbb2222',
+      filePath: 'src/old.ts',
+      empty: false,
+    });
+
+    const deleted = buildCommitFileDiffDescriptor(
+      { path: 'src/removed.ts', kind: 'deleted' },
+      commit,
+      repoRoot,
+    );
+    assert.deepEqual(deleted.right, {
+      type: 'git',
+      repoRoot,
+      ref: 'aaaa1111',
+      filePath: 'src/removed.ts',
+      empty: true,
+    });
+
+    const rootCommit: GitCommitEntry = { ...commit, parentHash: null };
+    const rootAdded = buildCommitFileDiffDescriptor(
+      { path: 'README.md', kind: 'added' },
+      rootCommit,
+      repoRoot,
+    );
+    assert.deepEqual(rootAdded.left, {
+      type: 'git',
+      repoRoot,
+      ref: 'aaaa1111',
+      filePath: 'README.md',
+      empty: true,
+    });
+  });
+
+  it('inspects branch commits, commit files, and commits worktree changes safely', async () => {
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'keera-git-commits-'));
+    try {
+      const repoDir = path.join(tmpRoot, 'repo');
+      const worktreeDir = path.join(tmpRoot, 'agent-wt');
+      await fs.promises.mkdir(repoDir, { recursive: true });
+
+      const git = (args: string[], cwd: string) => defaultExecGit(args, cwd);
+      await git(['init', '-b', 'main'], repoDir);
+      await git(['config', 'user.email', 'test@keera.dev'], repoDir);
+      await git(['config', 'user.name', 'Keera Test'], repoDir);
+
+      await fs.promises.writeFile(path.join(repoDir, 'base.txt'), 'line1\n', 'utf8');
+      await git(['add', '.'], repoDir);
+      await git(['commit', '-m', 'chore: initial commit'], repoDir);
+
+      const mainHead = (await git(['rev-parse', 'HEAD'], repoDir)).stdout.trim();
+
+      const sameBranchHistory = await inspectGitCommits(repoDir, mainHead, 'main');
+      assert.equal(sameBranchHistory.scope, 'recent');
+      assert.equal(sameBranchHistory.commits.length, 1);
+      assert.equal(sameBranchHistory.commits[0].subject, 'chore: initial commit');
+
+      await git(['worktree', 'add', '-b', 'feat/agent-branch', worktreeDir, 'main'], repoDir);
+
+      const emptyMsgResult = await commitWorktreeChanges(worktreeDir, '   ');
+      assert.equal(emptyMsgResult.ok, false);
+      if (!emptyMsgResult.ok) {
+        assert.equal(emptyMsgResult.reason, 'empty_message');
+      }
+
+      const cleanCommitResult = await commitWorktreeChanges(worktreeDir, 'feat: nothing here');
+      assert.equal(cleanCommitResult.ok, false);
+      if (!cleanCommitResult.ok) {
+        assert.equal(cleanCommitResult.reason, 'nothing_to_commit');
+      }
+
+      await fs.promises.writeFile(path.join(worktreeDir, 'base.txt'), 'line1\nline2\n', 'utf8');
+      await fs.promises.writeFile(path.join(worktreeDir, 'feature.ts'), 'export const x = 1;\n', 'utf8');
+
+      const commitResult = await commitWorktreeChanges(worktreeDir, 'feat: add feature file');
+      assert.equal(commitResult.ok, true);
+      if (commitResult.ok) {
+        assert.ok(commitResult.shortHash.length >= 7);
+        assert.equal(commitResult.subject, 'feat: add feature file');
+      }
+
+      const branchHistory = await inspectGitCommits(worktreeDir, mainHead, 'main');
+      assert.equal(branchHistory.scope, 'branch');
+      assert.equal(branchHistory.commits.length, 1);
+      assert.equal(branchHistory.commits[0].subject, 'feat: add feature file');
+      assert.equal(branchHistory.commits[0].parentHash, mainHead);
+
+      const commitFiles = await inspectCommitFiles(worktreeDir, branchHistory.commits[0]);
+      assert.deepEqual(
+        commitFiles.map((f) => ({ path: f.path, kind: f.kind })),
+        [
+          { path: 'base.txt', kind: 'modified' },
+          { path: 'feature.ts', kind: 'added' },
+        ],
+      );
+    } finally {
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('registers Git Changes sidebar view and title bar actions in package.json', () => {
+    const manifestPath = path.resolve(process.cwd(), 'package.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+      contributes: {
+        views: {
+          keera: Array<{ id: string; name: string }>;
+        };
+        commands: Array<{ command: string; title: string; icon?: string }>;
+        menus: {
+          'view/title': Array<{ command: string; when: string; group: string }>;
+        };
+      };
+    };
+
+    const views = manifest.contributes.views.keera;
+    const agentsIdx = views.findIndex((v) => v.id === 'keera.agentsView');
+    const gitChangesIdx = views.findIndex((v) => v.id === AGENT_GIT_CHANGES_VIEW_ID);
+    assert.ok(gitChangesIdx > agentsIdx, 'Git Changes view must be positioned below Projects & Agents');
+    assert.equal(views[gitChangesIdx].name, 'Git Changes');
+
+    for (const cmdId of [
+      COMMIT_AGENT_GIT_CHANGES_COMMAND,
+      OPEN_ALL_AGENT_GIT_DIFFS_COMMAND,
+      REFRESH_AGENT_GIT_CHANGES_COMMAND,
+    ]) {
+      assert.ok(
+        manifest.contributes.commands.some((c) => c.command === cmdId),
+        `package.json must declare ${cmdId}`,
+      );
+      assert.ok(
+        manifest.contributes.menus['view/title'].some(
+          (entry) =>
+            entry.command === cmdId && entry.when === `view == ${AGENT_GIT_CHANGES_VIEW_ID}`,
+        ),
+        `view/title must expose ${cmdId} on ${AGENT_GIT_CHANGES_VIEW_ID}`,
+      );
+    }
   });
 });
 
