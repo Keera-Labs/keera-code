@@ -15,6 +15,12 @@ import {
   resolveValidAgentDirectory,
 } from '../src/agentFolder';
 import {
+  isAlreadyActiveSingleFolderWorkspace,
+  OPEN_FOLDER_SAME_WINDOW_OPTIONS,
+  SWITCH_AGENT_WORKSPACE_COMMAND,
+  switchCurrentWorkspaceToAgent,
+} from '../src/agentWorkspace';
+import {
   buildEngineeringManagerItem,
   ENGINEERING_MANAGER_CONTEXT_VALUE,
   ENGINEERING_MANAGER_VIEW_ID,
@@ -1008,6 +1014,206 @@ describe('engineeringManager', () => {
           entry.command === OPEN_ENGINEERING_MANAGER_COMMAND && entry.group.startsWith('inline'),
       ),
       'Engineering Manager item must expose inline openEngineeringManager action',
+    );
+  });
+});
+
+describe('agentWorkspace', () => {
+  const makeWorktree = (overrides: Partial<KeeraWorktree>): KeeraWorktree => ({
+    path: '/workspace/repo',
+    branch: 'main',
+    head: 'abc123',
+    detached: false,
+    is_main: false,
+    is_current: false,
+    locked: false,
+    prunable: false,
+    agent_id: null,
+    agent_name: null,
+    ...overrides,
+  });
+
+  it('detects when the target path is already the sole open workspace folder', () => {
+    const target = path.resolve('/workspace/repo/.claude/worktrees/agent-42');
+    assert.equal(isAlreadyActiveSingleFolderWorkspace(target, [target], 'darwin'), true);
+    assert.equal(isAlreadyActiveSingleFolderWorkspace(target, [`${target}/`], 'darwin'), true);
+    assert.equal(isAlreadyActiveSingleFolderWorkspace(target, [], 'darwin'), false);
+    assert.equal(
+      isAlreadyActiveSingleFolderWorkspace(target, [target, '/workspace/other'], 'darwin'),
+      false,
+    );
+    assert.equal(
+      isAlreadyActiveSingleFolderWorkspace('/Workspace/Repo', ['/workspace/repo'], 'win32'),
+      true,
+    );
+    assert.equal(
+      isAlreadyActiveSingleFolderWorkspace('/Workspace/Repo', ['/workspace/repo'], 'linux'),
+      false,
+    );
+  });
+
+  it('switches the current window to the resolved agent worktree directory', async () => {
+    const opened: string[] = [];
+    const infos: string[] = [];
+    const errors: string[] = [];
+    const worktreePath = path.resolve('/workspace/repo/.claude/worktrees/agent-42');
+
+    const result = await switchCurrentWorkspaceToAgent({
+      agent: { id: 42, name: 'POC Engineer', use_worktree: true, worktree_branch: null, working_directory: null },
+      project: { path: '/workspace/repo' },
+      getWorktrees: async () => [makeWorktree({ path: worktreePath, agent_id: 42 })],
+      getCurrentWorkspaceFolders: () => [path.resolve('/workspace/repo')],
+      isDirectory: (p) => p === worktreePath,
+      openFolderInCurrentWindow: async (dirPath) => {
+        opened.push(dirPath);
+      },
+      showInfo: (msg) => {
+        infos.push(msg);
+      },
+      showError: (msg) => {
+        errors.push(msg);
+      },
+    });
+
+    assert.deepEqual(result, { status: 'switched', path: worktreePath, source: 'worktree' });
+    assert.deepEqual(opened, [worktreePath]);
+    assert.deepEqual(infos, []);
+    assert.deepEqual(errors, []);
+  });
+
+  it('avoids reloading when the current single-folder window is already in the agent directory', async () => {
+    const opened: string[] = [];
+    const infos: string[] = [];
+    const errors: string[] = [];
+    const worktreePath = path.resolve('/workspace/repo/.claude/worktrees/agent-42');
+
+    const result = await switchCurrentWorkspaceToAgent({
+      agent: { id: 42, name: 'POC Engineer', use_worktree: true, worktree_branch: null, working_directory: null },
+      project: { path: '/workspace/repo' },
+      getWorktrees: async () => [makeWorktree({ path: worktreePath, agent_id: 42 })],
+      getCurrentWorkspaceFolders: () => [worktreePath],
+      isDirectory: (p) => p === worktreePath,
+      openFolderInCurrentWindow: async (dirPath) => {
+        opened.push(dirPath);
+      },
+      showInfo: (msg) => {
+        infos.push(msg);
+      },
+      showError: (msg) => {
+        errors.push(msg);
+      },
+    });
+
+    assert.deepEqual(result, { status: 'already_open', path: worktreePath, source: 'worktree' });
+    assert.deepEqual(opened, []);
+    assert.equal(infos.length, 1);
+    assert.match(infos[0], /already open in "POC Engineer"/);
+    assert.deepEqual(errors, []);
+  });
+
+  it('still switches when currently in a multi-root workspace containing the agent directory', async () => {
+    const opened: string[] = [];
+    const worktreePath = path.resolve('/workspace/repo/.claude/worktrees/agent-42');
+
+    const result = await switchCurrentWorkspaceToAgent({
+      agent: { id: 42, name: 'POC Engineer', use_worktree: true, worktree_branch: null, working_directory: null },
+      project: { path: '/workspace/repo' },
+      getWorktrees: async () => [makeWorktree({ path: worktreePath, agent_id: 42 })],
+      getCurrentWorkspaceFolders: () => [worktreePath, path.resolve('/workspace/repo')],
+      isDirectory: (p) => p === worktreePath,
+      openFolderInCurrentWindow: async (dirPath) => {
+        opened.push(dirPath);
+      },
+      showInfo: () => {},
+      showError: () => {},
+    });
+
+    assert.deepEqual(result, { status: 'switched', path: worktreePath, source: 'worktree' });
+    assert.deepEqual(opened, [worktreePath]);
+  });
+
+  it('handles missing agent path and switch failures gracefully', async () => {
+    const errors: string[] = [];
+
+    const missingResult = await switchCurrentWorkspaceToAgent({
+      agent: { id: 10, name: 'Orphan', use_worktree: false, worktree_branch: null, working_directory: null },
+      project: null,
+      getWorktrees: async () => [],
+      getCurrentWorkspaceFolders: () => [],
+      isDirectory: () => false,
+      openFolderInCurrentWindow: async () => {
+        assert.fail('should not open folder when path is missing');
+      },
+      showInfo: () => {},
+      showError: (msg) => {
+        errors.push(msg);
+      },
+    });
+
+    assert.equal(missingResult.status, 'failed');
+    assert.match(errors[0], /No directory path is available for agent "Orphan"/);
+
+    const worktreePath = path.resolve('/workspace/repo/.claude/worktrees/agent-42');
+    const failedSwitch = await switchCurrentWorkspaceToAgent({
+      agent: { id: 42, name: 'POC Engineer', use_worktree: true, worktree_branch: null, working_directory: null },
+      project: { path: '/workspace/repo' },
+      getWorktrees: async () => [makeWorktree({ path: worktreePath, agent_id: 42 })],
+      getCurrentWorkspaceFolders: () => [path.resolve('/workspace/repo')],
+      isDirectory: (p) => p === worktreePath,
+      openFolderInCurrentWindow: async () => {
+        throw new Error('window refused folder switch');
+      },
+      showInfo: () => {},
+      showError: (msg) => {
+        errors.push(msg);
+      },
+    });
+
+    assert.equal(failedSwitch.status, 'failed');
+    assert.match(
+      errors[1],
+      /Failed to switch workspace to "POC Engineer": window refused folder switch/,
+    );
+  });
+
+  it('registers switchAgentWorkspace inline and context actions in package.json with same-window options', () => {
+    assert.deepEqual(OPEN_FOLDER_SAME_WINDOW_OPTIONS, {
+      forceNewWindow: false,
+      forceReuseWindow: true,
+    });
+
+    const manifestPath = path.resolve(process.cwd(), 'package.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+      contributes: {
+        commands: Array<{ command: string; title: string; icon?: string }>;
+        menus: {
+          'view/item/context': Array<{ command: string; when: string; group: string }>;
+        };
+      };
+    };
+
+    const command = manifest.contributes.commands.find(
+      (c) => c.command === SWITCH_AGENT_WORKSPACE_COMMAND,
+    );
+    assert.ok(command, 'package.json must declare keera.switchAgentWorkspace command');
+    assert.equal(command.icon, '$(arrow-swap)');
+
+    const agentMenus = manifest.contributes.menus['view/item/context'].filter(
+      (entry) => entry.when === 'view == keera.agentsView && viewItem == keeraAgent',
+    );
+    assert.ok(
+      agentMenus.some(
+        (entry) =>
+          entry.command === SWITCH_AGENT_WORKSPACE_COMMAND && entry.group.startsWith('inline'),
+      ),
+      'keeraAgent must expose inline switchAgentWorkspace action',
+    );
+    assert.ok(
+      agentMenus.some(
+        (entry) =>
+          entry.command === SWITCH_AGENT_WORKSPACE_COMMAND && entry.group.startsWith('1_manage'),
+      ),
+      'keeraAgent must expose context-menu switchAgentWorkspace action',
     );
   });
 });
