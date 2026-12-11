@@ -117,6 +117,12 @@
         "icon": "$(terminal)"
       },
       {
+        "command": "keera.referenceSelectionInAgent",
+        "title": "Reference Selection in Agent",
+        "category": "Keera",
+        "icon": "$(mention)"
+      },
+      {
         "command": "keera.runProjectCommand",
         "title": "Run Project Command in Agent Terminal",
         "category": "Keera",
@@ -214,6 +220,13 @@
       }
     ],
     "menus": {
+      "editor/context": [
+        {
+          "command": "keera.referenceSelectionInAgent",
+          "when": "editorTextFocus",
+          "group": "keera@1"
+        }
+      ],
       "view/title": [
         {
           "command": "keera.openEngineeringManager",
@@ -387,7 +400,15 @@
           "group": "1_keera@1"
         }
       ]
-    }
+    },
+    "keybindings": [
+      {
+        "command": "keera.referenceSelectionInAgent",
+        "key": "ctrl+alt+k",
+        "mac": "cmd+alt+k",
+        "when": "editorTextFocus"
+      }
+    ]
   },
   "dependencies": {
     "ws": "^8.18.0"

@@ -34,6 +34,13 @@ import {
   switchCurrentWorkspaceToAgent,
 } from '../src/agentWorkspace';
 import {
+  computeOneBasedLineRange,
+  formatCodeReference,
+  formatReferencePath,
+  REFERENCE_SELECTION_COMMAND,
+  referenceSelectionInAgent,
+} from '../src/codeReference';
+import {
   buildEngineeringManagerItem,
   ENGINEERING_MANAGER_CONTEXT_VALUE,
   ENGINEERING_MANAGER_VIEW_ID,
@@ -1663,6 +1670,354 @@ describe('agentGitChanges', () => {
       ),
       'keeraAgent context menu must expose Git Changes action',
     );
+  });
+});
+
+describe('codeReference', () => {
+  const sampleProject: KeeraProject = {
+    id: 10,
+    name: 'Code Plugin',
+    slug: 'code-plugin',
+    path: '/workspace/code-plugin',
+    language: 'typescript',
+    workspace_id: 1,
+    claude_status: 'idle',
+  };
+
+  const sampleAgent = normalizeAgent({
+    id: '42',
+    attributes: {
+      project_id: 10,
+      name: 'Code Reference Engineer',
+      slug: 'code-reference-engineer',
+      status: 'running',
+      use_worktree: true,
+      worktree_branch: 'feat/code-ref',
+    },
+  });
+
+  const sampleWorktrees: KeeraWorktree[] = [
+    {
+      path: '/workspace/code-plugin/.claude/worktrees/agent-42',
+      branch: 'feat/code-ref',
+      head: 'abc123',
+      detached: false,
+      is_main: false,
+      is_current: false,
+      locked: false,
+      prunable: false,
+      agent_id: 42,
+      agent_name: 'Code Reference Engineer',
+    },
+  ];
+
+  it('computes 1-based line ranges for empty, single-line, multi-line, trailing-newline, and reversed selections', () => {
+    assert.deepEqual(
+      computeOneBasedLineRange({ startLine: 9, startCharacter: 4, endLine: 9, endCharacter: 4 }),
+      { startLine: 10, endLine: 10 },
+    );
+
+    assert.deepEqual(
+      computeOneBasedLineRange({ startLine: 9, startCharacter: 0, endLine: 9, endCharacter: 18 }),
+      { startLine: 10, endLine: 10 },
+    );
+
+    assert.deepEqual(
+      computeOneBasedLineRange({ startLine: 9, startCharacter: 0, endLine: 10, endCharacter: 0 }),
+      { startLine: 10, endLine: 10 },
+    );
+
+    assert.deepEqual(
+      computeOneBasedLineRange({ startLine: 9, startCharacter: 0, endLine: 25, endCharacter: 0 }),
+      { startLine: 10, endLine: 25 },
+    );
+
+    assert.deepEqual(
+      computeOneBasedLineRange({ startLine: 9, startCharacter: 2, endLine: 24, endCharacter: 12 }),
+      { startLine: 10, endLine: 25 },
+    );
+
+    assert.deepEqual(
+      computeOneBasedLineRange({ startLine: 24, startCharacter: 12, endLine: 9, endCharacter: 2 }),
+      { startLine: 10, endLine: 25 },
+    );
+  });
+
+  it('formats paths relative to the agent root when inside it and absolute otherwise', () => {
+    assert.equal(
+      formatReferencePath(
+        '/workspace/code-plugin/.claude/worktrees/agent-42/src/extension.ts',
+        '/workspace/code-plugin/.claude/worktrees/agent-42',
+      ),
+      'src/extension.ts',
+    );
+
+    assert.equal(
+      formatReferencePath(
+        '/workspace/code-plugin/.claude/worktrees/agent-42/..env',
+        '/workspace/code-plugin/.claude/worktrees/agent-42',
+      ),
+      '..env',
+    );
+
+    assert.equal(
+      formatReferencePath(
+        '/workspace/other-repo/src/index.ts',
+        '/workspace/code-plugin/.claude/worktrees/agent-42',
+      ),
+      '/workspace/other-repo/src/index.ts',
+    );
+
+    assert.equal(
+      formatReferencePath('/workspace/code-plugin/src/index.ts', null),
+      '/workspace/code-plugin/src/index.ts',
+    );
+  });
+
+  it('formats single-line and multi-line @path#L references cleanly', () => {
+    assert.equal(
+      formatCodeReference({
+        filePath: '/workspace/code-plugin/src/extension.ts',
+        rootDirectory: '/workspace/code-plugin',
+        selection: { startLine: 9, startCharacter: 0, endLine: 25, endCharacter: 0 },
+      }),
+      '@src/extension.ts#L10-L25',
+    );
+
+    assert.equal(
+      formatCodeReference({
+        filePath: '/workspace/code-plugin/src/extension.ts',
+        rootDirectory: '/workspace/code-plugin',
+        selection: { startLine: 9, startCharacter: 3, endLine: 9, endCharacter: 3 },
+      }),
+      '@src/extension.ts#L10',
+    );
+  });
+
+  it('sends a formatted reference with trailing space to the active agent terminal using its worktree root', async () => {
+    const sentInputs: Array<{ agentId: number; text: string }> = [];
+    const opened: number[] = [];
+    let pickCalled = false;
+
+    const result = await referenceSelectionInAgent({
+      getActiveEditor: () => ({
+        uriScheme: 'file',
+        fsPath: '/workspace/code-plugin/.claude/worktrees/agent-42/src/terminalBridge.ts',
+        isUntitled: false,
+        selection: { startLine: 46, startCharacter: 0, endLine: 51, endCharacter: 0 },
+      }),
+      getActiveAgentTarget: () => ({ project: sampleProject, agent: sampleAgent }),
+      listAvailableAgents: () => [{ project: sampleProject, agent: sampleAgent }],
+      isConnected: () => true,
+      pickAgent: async () => {
+        pickCalled = true;
+        return undefined;
+      },
+      openAgentTerminal: (_project, agent) => {
+        opened.push(agent.id);
+      },
+      sendInputToAgent: (agentId, text) => {
+        sentInputs.push({ agentId, text });
+        return true;
+      },
+      getWorktrees: async () => sampleWorktrees,
+      showWarning: () => {
+        assert.fail('should not warn');
+      },
+      showInfo: () => {
+        assert.fail('should not show info');
+      },
+    });
+
+    assert.equal(result.sent, true);
+    assert.equal(result.reference, '@src/terminalBridge.ts#L47-L51');
+    assert.equal(result.agentId, 42);
+    assert.equal(pickCalled, false);
+    assert.deepEqual(opened, []);
+    assert.deepEqual(sentInputs, [{ agentId: 42, text: '@src/terminalBridge.ts#L47-L51 ' }]);
+  });
+
+  it('falls back to QuickPick when no agent terminal is open, opens the chosen terminal, and inserts the reference', async () => {
+    const events: string[] = [];
+
+    const result = await referenceSelectionInAgent({
+      getActiveEditor: () => ({
+        uriScheme: 'file',
+        fsPath: '/external/notes/spec.md',
+        isUntitled: false,
+        selection: { startLine: 3, startCharacter: 0, endLine: 3, endCharacter: 0 },
+      }),
+      getActiveAgentTarget: () => undefined,
+      listAvailableAgents: () => [{ project: sampleProject, agent: sampleAgent }],
+      isConnected: () => true,
+      pickAgent: async (candidates) => {
+        events.push(`pick:${candidates.length}`);
+        return candidates[0];
+      },
+      openAgentTerminal: (_project, agent) => {
+        events.push(`open:${agent.id}`);
+      },
+      sendInputToAgent: (agentId, text) => {
+        events.push(`send:${agentId}:${text}`);
+        return true;
+      },
+      getWorktrees: async () => sampleWorktrees,
+      showWarning: () => {
+        assert.fail('should not warn');
+      },
+      showInfo: () => {
+        assert.fail('should not show info');
+      },
+    });
+
+    assert.equal(result.sent, true);
+    assert.deepEqual(events, [
+      'pick:1',
+      'open:42',
+      'send:42:@/external/notes/spec.md#L4 ',
+    ]);
+  });
+
+  it('handles no active editor, untitled files, non-file schemes, no agents, and disconnected terminals cleanly', async () => {
+    const warnings: string[] = [];
+    const infos: string[] = [];
+
+    const baseDeps = {
+      getActiveAgentTarget: () => undefined,
+      listAvailableAgents: () => [],
+      isConnected: () => true,
+      pickAgent: async () => undefined,
+      openAgentTerminal: () => {},
+      sendInputToAgent: () => true,
+      getWorktrees: async () => [],
+      showWarning: (msg: string) => warnings.push(msg),
+      showInfo: (msg: string) => infos.push(msg),
+    };
+
+    assert.equal(
+      (await referenceSelectionInAgent({ ...baseDeps, getActiveEditor: () => undefined })).sent,
+      false,
+    );
+    assert.match(warnings[0], /No active editor/);
+
+    assert.equal(
+      (
+        await referenceSelectionInAgent({
+          ...baseDeps,
+          getActiveEditor: () => ({
+            uriScheme: 'untitled',
+            fsPath: 'Untitled-1',
+            isUntitled: true,
+            selection: { startLine: 0, startCharacter: 0, endLine: 0, endCharacter: 0 },
+          }),
+        })
+      ).sent,
+      false,
+    );
+    assert.match(warnings[1], /untitled file/i);
+
+    assert.equal(
+      (
+        await referenceSelectionInAgent({
+          ...baseDeps,
+          getActiveEditor: () => ({
+            uriScheme: 'keera-git',
+            fsPath: '/src/app.ts',
+            isUntitled: false,
+            selection: { startLine: 0, startCharacter: 0, endLine: 0, endCharacter: 0 },
+          }),
+        })
+      ).sent,
+      false,
+    );
+    assert.match(warnings[2], /local files on disk/i);
+
+    assert.equal(
+      (
+        await referenceSelectionInAgent({
+          ...baseDeps,
+          getActiveEditor: () => ({
+            uriScheme: 'file',
+            fsPath: '/workspace/code-plugin/src/app.ts',
+            isUntitled: false,
+            selection: { startLine: 0, startCharacter: 0, endLine: 0, endCharacter: 0 },
+          }),
+        })
+      ).sent,
+      false,
+    );
+    assert.match(infos[0], /No Keera agents available/);
+
+    assert.equal(
+      (
+        await referenceSelectionInAgent({
+          ...baseDeps,
+          isConnected: () => false,
+          getActiveEditor: () => ({
+            uriScheme: 'file',
+            fsPath: '/workspace/code-plugin/src/app.ts',
+            isUntitled: false,
+            selection: { startLine: 0, startCharacter: 0, endLine: 0, endCharacter: 0 },
+          }),
+        })
+      ).sent,
+      false,
+    );
+    assert.match(warnings[3], /Not connected to Keera/);
+
+    assert.equal(
+      (
+        await referenceSelectionInAgent({
+          ...baseDeps,
+          getActiveEditor: () => ({
+            uriScheme: 'file',
+            fsPath: '/workspace/code-plugin/src/app.ts',
+            isUntitled: false,
+            selection: { startLine: 0, startCharacter: 0, endLine: 0, endCharacter: 0 },
+          }),
+          getActiveAgentTarget: () => ({ project: sampleProject, agent: sampleAgent }),
+          sendInputToAgent: () => false,
+        })
+      ).sent,
+      false,
+    );
+    assert.match(warnings[4], /disconnected/i);
+  });
+
+  it('registers command, editor/context menu, and keybinding in package.json', () => {
+    const manifestPath = path.resolve(process.cwd(), 'package.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+      contributes: {
+        commands: Array<{ command: string; title: string; category?: string; icon?: string }>;
+        menus: {
+          'editor/context'?: Array<{ command: string; when?: string; group?: string }>;
+        };
+        keybindings?: Array<{ command: string; key: string; mac?: string; when?: string }>;
+      };
+    };
+
+    const command = manifest.contributes.commands.find(
+      (c) => c.command === REFERENCE_SELECTION_COMMAND,
+    );
+    assert.ok(command, 'keera.referenceSelectionInAgent command must be registered');
+    assert.equal(command.category, 'Keera');
+
+    const editorContextEntries = manifest.contributes.menus['editor/context'] ?? [];
+    assert.ok(
+      editorContextEntries.some(
+        (entry) =>
+          entry.command === REFERENCE_SELECTION_COMMAND && entry.when === 'editorTextFocus',
+      ),
+      'editor/context must expose keera.referenceSelectionInAgent when editorTextFocus',
+    );
+
+    const keybinding = (manifest.contributes.keybindings ?? []).find(
+      (kb) => kb.command === REFERENCE_SELECTION_COMMAND,
+    );
+    assert.ok(keybinding, 'keybinding must be registered for keera.referenceSelectionInAgent');
+    assert.equal(keybinding.key, 'ctrl+alt+k');
+    assert.equal(keybinding.mac, 'cmd+alt+k');
+    assert.equal(keybinding.when, 'editorTextFocus');
   });
 });
 
