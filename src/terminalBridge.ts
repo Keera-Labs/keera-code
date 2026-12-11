@@ -1,11 +1,13 @@
 import * as vscode from 'vscode';
 import WebSocket, { RawData } from 'ws';
 import { buildWebSocketUrl } from './config';
+import { AgentTerminalTarget } from './projectCommands';
 import { KeeraAgent, KeeraProject } from './types';
 
 interface ManagedSession {
   terminal: vscode.Terminal;
   pty: KeeraPseudoterminal;
+  agentTarget?: AgentTerminalTarget;
 }
 
 class KeeraPseudoterminal implements vscode.Pseudoterminal {
@@ -18,6 +20,7 @@ class KeeraPseudoterminal implements vscode.Pseudoterminal {
   private ws: WebSocket | null = null;
   private dimensions: vscode.TerminalDimensions | undefined;
   private closed = false;
+  private pendingInputs: string[] = [];
 
   constructor(
     private readonly wsUrl: string,
@@ -32,6 +35,7 @@ class KeeraPseudoterminal implements vscode.Pseudoterminal {
 
   public close(): void {
     this.closed = true;
+    this.pendingInputs = [];
     if (this.ws) {
       try {
         this.ws.close(1000, 'VS Code terminal closed');
@@ -48,6 +52,17 @@ class KeeraPseudoterminal implements vscode.Pseudoterminal {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(data);
     }
+  }
+
+  public sendInput(data: string): void {
+    if (this.closed) {
+      return;
+    }
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(data);
+      return;
+    }
+    this.pendingInputs.push(data);
   }
 
   public setDimensions(dimensions: vscode.TerminalDimensions): void {
@@ -74,6 +89,13 @@ class KeeraPseudoterminal implements vscode.Pseudoterminal {
       }
       if (this.dimensions) {
         this.sendResize(this.dimensions);
+      }
+      if (this.pendingInputs.length > 0) {
+        const queued = this.pendingInputs;
+        this.pendingInputs = [];
+        for (const chunk of queued) {
+          ws.send(chunk);
+        }
       }
     });
 
@@ -184,6 +206,7 @@ export class KeeraTerminalManager implements vscode.Disposable {
     const key = `agent:${agent.id}`;
     const existing = this.sessions.get(key);
     if (existing) {
+      existing.agentTarget = { project, agent };
       existing.terminal.show();
       return;
     }
@@ -202,7 +225,7 @@ export class KeeraTerminalManager implements vscode.Disposable {
       iconPath: new vscode.ThemeIcon('hubot'),
     });
 
-    this.sessions.set(key, { terminal, pty });
+    this.sessions.set(key, { terminal, pty, agentTarget: { project, agent } });
     this.sessionsChangeEmitter.fire();
     terminal.show();
   }
@@ -241,6 +264,48 @@ export class KeeraTerminalManager implements vscode.Disposable {
     session.pty.restartCli();
     session.terminal.show();
     return true;
+  }
+
+  public getAgentSessionForTerminal(
+    terminal: vscode.Terminal | undefined,
+  ): AgentTerminalTarget | undefined {
+    if (!terminal) {
+      return undefined;
+    }
+    for (const session of this.sessions.values()) {
+      if (session.terminal === terminal && session.agentTarget) {
+        return session.agentTarget;
+      }
+    }
+    return undefined;
+  }
+
+  public getActiveAgentSession(): AgentTerminalTarget | undefined {
+    return this.getAgentSessionForTerminal(vscode.window.activeTerminal);
+  }
+
+  public getOpenAgentIds(): Set<number> {
+    const ids = new Set<number>();
+    for (const session of this.sessions.values()) {
+      if (session.agentTarget) {
+        ids.add(session.agentTarget.agent.id);
+      }
+    }
+    return ids;
+  }
+
+  public runCommandInAgentTerminal(
+    project: KeeraProject,
+    agent: KeeraAgent,
+    commandPayload: string,
+  ): void {
+    this.openAgentTerminal(project, agent);
+    const session = this.sessions.get(`agent:${agent.id}`);
+    if (!session) {
+      return;
+    }
+    session.pty.sendInput(commandPayload);
+    session.terminal.show();
   }
 
   public dispose(): void {
