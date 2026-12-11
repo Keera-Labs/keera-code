@@ -141,7 +141,7 @@ class MessageNode extends vscode.TreeItem {
 function iconForAgentStatus(status: AgentStatus): vscode.ThemeIcon {
   switch (status) {
     case 'running':
-      return new vscode.ThemeIcon('sync~spin', new vscode.ThemeColor('charts.green'));
+      return new vscode.ThemeIcon('loading~spin', new vscode.ThemeColor('charts.green'));
     case 'needs_input':
       return new vscode.ThemeIcon('bell-dot', new vscode.ThemeColor('charts.yellow'));
     case 'waiting':
