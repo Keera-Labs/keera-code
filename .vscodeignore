@@ -1,5 +1,13 @@
 .vscode/**
 .vscode-test/**
+.claude/**
+.worktrees/**
+.agents/**
+.github/**
+.mcp.json
+.env
+.env.*
+**/.DS_Store
 src/**
 tests/**
 dist-tests/**
