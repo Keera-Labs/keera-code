@@ -7,6 +7,8 @@ import {
   isProjectHidden,
   mergeProjectVisibility,
 } from './projectFilter';
+import { planSidebarRefresh } from './sidebarRefreshPlan';
+import { SidebarChange } from './sidebarSocket';
 import {
   KeeraAgent,
   KeeraProject,
@@ -44,7 +46,8 @@ export class KeeraState implements vscode.Disposable {
   public activeProjectId: number | null = null;
   public projectSearchQuery = '';
 
-  private refreshing = false;
+  private refreshRun: Promise<void> | null = null;
+  private refreshRequestedDuringRun = false;
 
   constructor(private readonly client: KeeraClient) {}
 
@@ -119,11 +122,61 @@ export class KeeraState implements vscode.Disposable {
     return count;
   }
 
-  public async refresh(): Promise<void> {
-    if (this.refreshing) {
+  public refresh(): Promise<void> {
+    if (this.refreshRun) {
+      this.refreshRequestedDuringRun = true;
+      return this.refreshRun;
+    }
+    this.refreshRun = this.runRefreshes().finally(() => {
+      this.refreshRun = null;
+    });
+    return this.refreshRun;
+  }
+
+  public async applySidebarChanges(changes: readonly SidebarChange[]): Promise<void> {
+    const plan = planSidebarRefresh(changes, this.activeProjectId);
+    if (plan.full || this.refreshRun || !this.connected) {
+      await this.refresh();
       return;
     }
-    this.refreshing = true;
+
+    const activeProjectId = this.activeProjectId;
+    const agentProjectIds =
+      plan.agentProjectIds === 'all'
+        ? this.projects.map((project) => project.id)
+        : plan.agentProjectIds.filter((projectId) => this.getProjectById(projectId));
+    const tasks = plan.tasks && activeProjectId !== null;
+    const worktrees = plan.worktrees && activeProjectId !== null;
+    if (!plan.inbox && agentProjectIds.length === 0 && !tasks && !worktrees) {
+      return;
+    }
+
+    await Promise.allSettled([
+      plan.inbox ? this.loadPendingQuestions() : undefined,
+      agentProjectIds.length > 0 ? this.loadAgents(agentProjectIds) : undefined,
+      tasks ? this.loadTasks(activeProjectId) : undefined,
+      worktrees ? this.loadWorktrees(activeProjectId) : undefined,
+    ]);
+    this.didChangeEmitter.fire();
+  }
+
+  public markLiveUpdatesDisconnected(reason: string): void {
+    if (!this.connected && this.lastError === reason) {
+      return;
+    }
+    this.connected = false;
+    this.lastError = reason;
+    this.didChangeEmitter.fire();
+  }
+
+  private async runRefreshes(): Promise<void> {
+    do {
+      this.refreshRequestedDuringRun = false;
+      await this.loadAll();
+    } while (this.refreshRequestedDuringRun);
+  }
+
+  private async loadAll(): Promise<void> {
     try {
       const [visibleProjects, allProjects, pendingQuestions] = await Promise.all([
         this.client.listProjects({ includeHidden: false }),
@@ -140,28 +193,55 @@ export class KeeraState implements vscode.Disposable {
 
       this.ensureActiveProjectSelection();
 
-      const agentResults = await Promise.allSettled(
-        projects.map(async (project) => ({
-          projectId: project.id,
-          agents: await this.client.listAgents(project.id),
-        })),
-      );
-
-      const nextAgents = new Map<number, KeeraAgent[]>();
-      for (const result of agentResults) {
-        if (result.status === 'fulfilled') {
-          nextAgents.set(result.value.projectId, result.value.agents);
-        }
-      }
-      this.agentsByProject = nextAgents;
+      this.agentsByProject = await this.fetchAgents(projects.map((project) => project.id));
 
       await this.refreshActiveProjectDetails();
     } catch (error) {
       this.connected = false;
       this.lastError = error instanceof Error ? error.message : 'Unable to connect to Keera';
     } finally {
-      this.refreshing = false;
       this.didChangeEmitter.fire();
+    }
+  }
+
+  private async loadPendingQuestions(): Promise<void> {
+    this.pendingQuestions = await this.client.listPendingQuestions();
+  }
+
+  private async loadAgents(projectIds: readonly number[]): Promise<void> {
+    for (const [projectId, agents] of await this.fetchAgents(projectIds)) {
+      this.agentsByProject.set(projectId, agents);
+    }
+  }
+
+  private async fetchAgents(projectIds: readonly number[]): Promise<Map<number, KeeraAgent[]>> {
+    const results = await Promise.allSettled(
+      projectIds.map(async (projectId) => ({
+        projectId,
+        agents: await this.client.listAgents(projectId),
+      })),
+    );
+    const agentsByProject = new Map<number, KeeraAgent[]>();
+    for (const result of results) {
+      if (result.status === 'fulfilled') {
+        agentsByProject.set(result.value.projectId, result.value.agents);
+      }
+    }
+    return agentsByProject;
+  }
+
+  private async loadTasks(projectId: number): Promise<void> {
+    const tasks = await this.client.listTasks(projectId);
+    if (this.activeProjectId === projectId) {
+      this.tasks = tasks;
+    }
+  }
+
+  private async loadWorktrees(projectId: number): Promise<void> {
+    const worktrees = await this.client.listWorktrees(projectId);
+    this.worktreesByProject.set(projectId, worktrees);
+    if (this.activeProjectId === projectId) {
+      this.worktrees = worktrees;
     }
   }
 
@@ -172,15 +252,19 @@ export class KeeraState implements vscode.Disposable {
       return;
     }
 
+    const projectId = this.activeProjectId;
     const [tasksResult, worktreesResult] = await Promise.allSettled([
-      this.client.listTasks(this.activeProjectId),
-      this.client.listWorktrees(this.activeProjectId),
+      this.loadTasks(projectId),
+      this.loadWorktrees(projectId),
     ]);
-
-    this.tasks = tasksResult.status === 'fulfilled' ? tasksResult.value : [];
-    this.worktrees = worktreesResult.status === 'fulfilled' ? worktreesResult.value : [];
-    if (worktreesResult.status === 'fulfilled') {
-      this.worktreesByProject.set(this.activeProjectId, worktreesResult.value);
+    if (this.activeProjectId !== projectId) {
+      return;
+    }
+    if (tasksResult.status === 'rejected') {
+      this.tasks = [];
+    }
+    if (worktreesResult.status === 'rejected') {
+      this.worktrees = [];
     }
   }
 

@@ -110,6 +110,17 @@ import {
   normalizeTask,
 } from '../src/types';
 import { buildWebSocketUrl, isLoopbackHost, validateServerUrl } from '../src/urlUtils';
+import { planSidebarRefresh } from '../src/sidebarRefreshPlan';
+import {
+  buildSidebarSocketUrl,
+  parsePusherFrame,
+  reconnectDelayMs,
+  SidebarChange,
+  sidebarChangeFromFrame,
+  SidebarSocket,
+} from '../src/sidebarSocket';
+import { AddressInfo } from 'node:net';
+import { WebSocketServer, WebSocket as WsClient } from 'ws';
 
 describe('urlUtils', () => {
   it('validates http and https URLs and rejects other schemes', () => {
@@ -2915,13 +2926,11 @@ describe('settings', () => {
     assert.equal(serverUrl.defaultValue, 'http://127.0.0.1:4545');
     assert.equal(serverUrl.isModified, true);
 
-    const pollInterval = settings.find((s) => s.fullKey === 'keera.pollIntervalMs');
-    assert.ok(pollInterval);
-    assert.equal(pollInterval.label, 'Poll Interval (ms)');
-    assert.equal(pollInterval.inputType, 'number');
-    assert.equal(pollInterval.minimum, 2000);
-    assert.equal(pollInterval.maximum, 60000);
-    assert.equal(pollInterval.isModified, false);
+    assert.equal(
+      settings.some((s) => s.fullKey === 'keera.pollIntervalMs'),
+      false,
+      'live updates replaced polling, so no poll interval setting is contributed',
+    );
   });
 
   it('validates setting updates for URLs, numbers, booleans, and enums', () => {
@@ -2939,7 +2948,7 @@ describe('settings', () => {
 
     assert.deepEqual(
       validateSettingValue(
-        'keera.pollIntervalMs',
+        'keera.exampleNumber',
         { type: 'number', minimum: 2000, maximum: 60000 },
         5000,
       ),
@@ -2947,7 +2956,7 @@ describe('settings', () => {
     );
     assert.equal(
       validateSettingValue(
-        'keera.pollIntervalMs',
+        'keera.exampleNumber',
         { type: 'number', minimum: 2000, maximum: 60000 },
         500,
       ).ok,
@@ -2955,7 +2964,7 @@ describe('settings', () => {
     );
     assert.equal(
       validateSettingValue(
-        'keera.pollIntervalMs',
+        'keera.exampleNumber',
         { type: 'number', minimum: 2000, maximum: 60000 },
         120000,
       ).ok,
@@ -3136,3 +3145,253 @@ describe('sidebarKeybinding', () => {
     );
   });
 });
+
+describe('sidebarSocket', () => {
+  it('builds the Reverb app URL from the server URL', () => {
+    assert.equal(
+      buildSidebarSocketUrl('https://keera.example:8443/'),
+      'wss://keera.example:8443/app/local?protocol=7&client=keera-vscode',
+    );
+    assert.equal(
+      buildSidebarSocketUrl('http://127.0.0.1:4545'),
+      'ws://127.0.0.1:4545/app/local?protocol=7&client=keera-vscode',
+    );
+  });
+
+  it('backs off exponentially up to the cap', () => {
+    assert.deepEqual(
+      [0, 1, 2, 3, 4, 5, 6].map((attempt) => reconnectDelayMs(attempt, 1000, 30000)),
+      [1000, 2000, 4000, 8000, 16000, 30000, 30000],
+    );
+  });
+
+  it('parses sidebar changes whether data is an object or a JSON string', () => {
+    const fromObject = parsePusherFrame(
+      JSON.stringify({ event: 'changed', channel: 'sidebar-tasks', data: { project_id: 4 } }),
+    );
+    const fromString = parsePusherFrame(
+      JSON.stringify({ event: 'changed', channel: 'sidebar-inbox', data: '{"project_id":null}' }),
+    );
+    assert.ok(fromObject && fromString);
+    assert.deepEqual(sidebarChangeFromFrame(fromObject), { scope: 'tasks', projectId: 4 });
+    assert.deepEqual(sidebarChangeFromFrame(fromString), { scope: 'inbox', projectId: null });
+  });
+
+  it('ignores malformed frames, unknown channels and other events', () => {
+    assert.equal(parsePusherFrame('not json'), null);
+    assert.equal(parsePusherFrame(JSON.stringify({ data: {} })), null);
+    const unknown = parsePusherFrame(
+      JSON.stringify({ event: 'changed', channel: 'sidebar-engineering-manager', data: {} }),
+    );
+    assert.ok(unknown);
+    assert.equal(sidebarChangeFromFrame(unknown), null);
+    const other = parsePusherFrame(
+      JSON.stringify({ event: 'pusher_internal:subscription_succeeded', channel: 'sidebar-agents', data: {} }),
+    );
+    assert.ok(other);
+    assert.equal(sidebarChangeFromFrame(other), null);
+  });
+
+  describe('against a Pusher-protocol server', () => {
+    interface FakeReverb {
+      server: WebSocketServer;
+      port: number;
+      subscriptions: string[];
+      sockets: Set<WsClient>;
+    }
+
+    const startServer = async (port = 0): Promise<FakeReverb> => {
+      const server = new WebSocketServer({ host: '127.0.0.1', port });
+      await new Promise<void>((resolve) => server.once('listening', () => resolve()));
+      const fake: FakeReverb = {
+        server,
+        port: (server.address() as AddressInfo).port,
+        subscriptions: [],
+        sockets: new Set(),
+      };
+      server.on('connection', (socket, request) => {
+        assert.equal(request.url, '/app/local?protocol=7&client=keera-vscode');
+        fake.sockets.add(socket);
+        socket.on('close', () => fake.sockets.delete(socket));
+        socket.on('message', (raw) => {
+          const message = JSON.parse(raw.toString()) as { event: string; data: { channel: string } };
+          if (message.event === 'pusher:subscribe') {
+            fake.subscriptions.push(message.data.channel);
+          }
+        });
+        socket.send(
+          JSON.stringify({
+            event: 'pusher:connection_established',
+            data: JSON.stringify({ socket_id: '1.1', activity_timeout: 120 }),
+          }),
+        );
+      });
+      return fake;
+    };
+
+    const stopServer = async (fake: FakeReverb) => {
+      for (const socket of fake.sockets) {
+        socket.terminate();
+      }
+      await new Promise<void>((resolve) => fake.server.close(() => resolve()));
+    };
+
+    const broadcast = (fake: FakeReverb, channel: string, projectId: number | null) => {
+      for (const socket of fake.sockets) {
+        socket.send(JSON.stringify({ event: 'changed', channel, data: { project_id: projectId } }));
+      }
+    };
+
+    const waitFor = async (predicate: () => boolean, timeoutMs = 3000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (!predicate()) {
+        if (Date.now() > deadline) {
+          throw new Error('timed out waiting for condition');
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    };
+
+    const createRecorder = () => {
+      const recorder = {
+        connected: 0,
+        disconnects: [] as string[],
+        batches: [] as SidebarChange[][],
+      };
+      return {
+        recorder,
+        handlers: {
+          onConnected: () => {
+            recorder.connected += 1;
+          },
+          onDisconnected: (reason: string) => {
+            recorder.disconnects.push(reason);
+          },
+          onChanges: (changes: SidebarChange[]) => {
+            recorder.batches.push(changes);
+          },
+        },
+      };
+    };
+
+    it('subscribes to every sidebar channel and coalesces bursts into one batch', async () => {
+      const fake = await startServer();
+      const { recorder, handlers } = createRecorder();
+      const socket = new SidebarSocket(() => `http://127.0.0.1:${fake.port}`, handlers, {
+        coalesceMs: 30,
+      });
+      try {
+        socket.start();
+        await waitFor(() => fake.subscriptions.length === 4);
+        assert.deepEqual(fake.subscriptions, [
+          'sidebar-agents',
+          'sidebar-inbox',
+          'sidebar-tasks',
+          'sidebar-projects',
+        ]);
+        assert.equal(recorder.connected, 1);
+        assert.equal(socket.isConnected, true);
+
+        broadcast(fake, 'sidebar-agents', 3);
+        broadcast(fake, 'sidebar-tasks', 3);
+        broadcast(fake, 'sidebar-engineering-manager', null);
+        await waitFor(() => recorder.batches.length === 1);
+        await new Promise((resolve) => setTimeout(resolve, 60));
+
+        assert.deepEqual(recorder.batches, [
+          [
+            { scope: 'agents', projectId: 3 },
+            { scope: 'tasks', projectId: 3 },
+          ],
+        ]);
+      } finally {
+        socket.dispose();
+        await stopServer(fake);
+      }
+    });
+
+    it('reconnects with backoff after the server restarts and reports each reconnect', async () => {
+      let fake = await startServer();
+      const port = fake.port;
+      const { recorder, handlers } = createRecorder();
+      const socket = new SidebarSocket(() => `http://127.0.0.1:${port}`, handlers, {
+        baseReconnectDelayMs: 20,
+        maxReconnectDelayMs: 80,
+      });
+      try {
+        socket.start();
+        await waitFor(() => recorder.connected === 1);
+
+        await stopServer(fake);
+        await waitFor(() => recorder.disconnects.length >= 2);
+        assert.equal(socket.isConnected, false);
+
+        fake = await startServer(port);
+        await waitFor(() => recorder.connected === 2);
+        await waitFor(() => fake.subscriptions.length === 4);
+        assert.equal(socket.isConnected, true);
+      } finally {
+        socket.dispose();
+        await stopServer(fake);
+      }
+    });
+
+    it('stops reconnecting once disposed', async () => {
+      const fake = await startServer();
+      const { recorder, handlers } = createRecorder();
+      const socket = new SidebarSocket(() => `http://127.0.0.1:${fake.port}`, handlers, {
+        baseReconnectDelayMs: 10,
+      });
+      socket.start();
+      await waitFor(() => recorder.connected === 1);
+      socket.dispose();
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      assert.equal(fake.sockets.size, 0);
+      assert.equal(recorder.disconnects.length, 0);
+      await stopServer(fake);
+    });
+  });
+});
+
+describe('planSidebarRefresh', () => {
+  it('refetches everything when projects change', () => {
+    assert.equal(planSidebarRefresh([{ scope: 'projects', projectId: 2 }], 1).full, true);
+  });
+
+  it('refetches only the agents of the changed projects and the active worktrees', () => {
+    const plan = planSidebarRefresh(
+      [
+        { scope: 'agents', projectId: 1 },
+        { scope: 'agents', projectId: 2 },
+        { scope: 'agents', projectId: 1 },
+      ],
+      1,
+    );
+    assert.deepEqual(plan, {
+      full: false,
+      inbox: false,
+      agentProjectIds: [1, 2],
+      tasks: false,
+      worktrees: true,
+    });
+  });
+
+  it('refetches all agents for an unscoped agents change', () => {
+    assert.equal(planSidebarRefresh([{ scope: 'agents', projectId: null }], null).agentProjectIds, 'all');
+  });
+
+  it('refetches tasks only when the change touches the active project', () => {
+    assert.equal(planSidebarRefresh([{ scope: 'tasks', projectId: 2 }], 1).tasks, false);
+    assert.equal(planSidebarRefresh([{ scope: 'tasks', projectId: 1 }], 1).tasks, true);
+    assert.equal(planSidebarRefresh([{ scope: 'tasks', projectId: null }], 1).tasks, true);
+    assert.equal(planSidebarRefresh([{ scope: 'tasks', projectId: 1 }], null).tasks, false);
+  });
+
+  it('refetches the inbox for inbox changes', () => {
+    const plan = planSidebarRefresh([{ scope: 'inbox', projectId: 5 }], 1);
+    assert.equal(plan.inbox, true);
+    assert.deepEqual(plan.agentProjectIds, []);
+    assert.equal(plan.worktrees, false);
+  });
+});
+
