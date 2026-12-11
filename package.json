@@ -123,6 +123,12 @@
         "icon": "$(files)"
       },
       {
+        "command": "keera.viewAgentGitChanges",
+        "title": "Git Changes",
+        "category": "Keera",
+        "icon": "$(git-compare)"
+      },
+      {
         "command": "keera.openAgentFolder",
         "title": "Open Agent Folder in New Window",
         "category": "Keera",
@@ -280,19 +286,24 @@
           "group": "inline@2"
         },
         {
-          "command": "keera.openAgentFolder",
+          "command": "keera.viewAgentGitChanges",
           "when": "view == keera.agentsView && viewItem == keeraAgent",
           "group": "inline@3"
         },
         {
-          "command": "keera.restartAgentCli",
+          "command": "keera.openAgentFolder",
           "when": "view == keera.agentsView && viewItem == keeraAgent",
           "group": "inline@4"
         },
         {
-          "command": "keera.deleteAgent",
+          "command": "keera.restartAgentCli",
           "when": "view == keera.agentsView && viewItem == keeraAgent",
           "group": "inline@5"
+        },
+        {
+          "command": "keera.deleteAgent",
+          "when": "view == keera.agentsView && viewItem == keeraAgent",
+          "group": "inline@6"
         },
         {
           "command": "keera.browseAgentFiles",
@@ -300,14 +311,19 @@
           "group": "1_manage@1"
         },
         {
-          "command": "keera.openAgentFolder",
+          "command": "keera.viewAgentGitChanges",
           "when": "view == keera.agentsView && viewItem == keeraAgent",
           "group": "1_manage@2"
         },
         {
-          "command": "keera.deleteAgent",
+          "command": "keera.openAgentFolder",
           "when": "view == keera.agentsView && viewItem == keeraAgent",
           "group": "1_manage@3"
+        },
+        {
+          "command": "keera.deleteAgent",
+          "when": "view == keera.agentsView && viewItem == keeraAgent",
+          "group": "1_manage@4"
         },
         {
           "command": "keera.answerQuestion",
