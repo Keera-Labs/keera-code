@@ -16,6 +16,11 @@ import {
   readGitFileAtRef,
   VIEW_AGENT_GIT_CHANGES_COMMAND,
 } from './agentGitChanges';
+import {
+  OPEN_FOLDER_SAME_WINDOW_OPTIONS,
+  SWITCH_AGENT_WORKSPACE_COMMAND,
+  switchCurrentWorkspaceToAgent,
+} from './agentWorkspace';
 import { getKeeraConfig, isLoopbackHost, validateServerUrl } from './config';
 import { ENGINEERING_MANAGER_VIEW_ID } from './engineeringManager';
 import { KeeraClient } from './keeraClient';
@@ -27,7 +32,7 @@ import {
 } from './projectCommands';
 import { KeeraState } from './state';
 import { KeeraTerminalManager } from './terminalBridge';
-import { AgentType, TaskComplexity, TaskStatus } from './types';
+import { AgentType, KeeraAgent, KeeraProject, TaskComplexity, TaskStatus } from './types';
 import { AgentNode, AgentsTreeProvider, ProjectNode } from './views/agentsView';
 import { EngineeringManagerTreeProvider } from './views/engineeringManagerView';
 import { InboxTreeProvider, QuestionNode } from './views/inboxView';
@@ -207,6 +212,29 @@ export function activate(context: vscode.ExtensionContext): void {
     });
   };
 
+  const switchAgentWorkspace = async (project: KeeraProject, agent: KeeraAgent): Promise<void> => {
+    await switchCurrentWorkspaceToAgent({
+      agent,
+      project,
+      getWorktrees: () => state.getWorktreesForProject(project.id),
+      getCurrentWorkspaceFolders: () =>
+        (vscode.workspace.workspaceFolders ?? []).map((folder) => folder.uri.fsPath),
+      openFolderInCurrentWindow: async (dirPath) => {
+        await vscode.commands.executeCommand(
+          'vscode.openFolder',
+          vscode.Uri.file(dirPath),
+          OPEN_FOLDER_SAME_WINDOW_OPTIONS,
+        );
+      },
+      showInfo: (message) => {
+        vscode.window.showInformationMessage(message);
+      },
+      showError: (message) => {
+        vscode.window.showErrorMessage(message);
+      },
+    });
+  };
+
   const agentClickHandler = new AgentClickHandler<AgentNode>({
     onSingleClick: (node) => {
       terminalManager.openAgentTerminal(node.project, node.agent);
@@ -332,6 +360,17 @@ export function activate(context: vscode.ExtensionContext): void {
         await agentsView.reveal(node, { expand: true, select: true, focus: true });
       } catch (error) {
         showError('Failed to open agent files', error);
+      }
+    }),
+
+    vscode.commands.registerCommand(SWITCH_AGENT_WORKSPACE_COMMAND, async (node?: AgentNode) => {
+      if (node?.project && node?.agent) {
+        await switchAgentWorkspace(node.project, node.agent);
+        return;
+      }
+      const picked = await pickAgent(state, 'Select an agent to switch this window\'s workspace to');
+      if (picked) {
+        await switchAgentWorkspace(picked.project, picked.agent);
       }
     }),
 
@@ -750,10 +789,10 @@ function warnIfInsecureRemoteUrl(serverUrl: string): void {
   }
 }
 
-async function pickAndOpenAgentTerminal(
+async function pickAgent(
   state: KeeraState,
-  terminalManager: KeeraTerminalManager,
-): Promise<void> {
+  placeHolder: string,
+): Promise<{ project: KeeraProject; agent: KeeraAgent } | undefined> {
   const items: Array<{ label: string; description: string; projectId: number; agentId: number }> = [];
   for (const project of state.projects) {
     for (const agent of state.agentsByProject.get(project.id) ?? []) {
@@ -767,20 +806,29 @@ async function pickAndOpenAgentTerminal(
   }
   if (items.length === 0) {
     vscode.window.showInformationMessage('No Keera agents found.');
-    return;
+    return undefined;
   }
-  const picked = await vscode.window.showQuickPick(items, {
-    placeHolder: 'Select an agent to open its terminal',
-  });
+  const picked = await vscode.window.showQuickPick(items, { placeHolder });
   if (!picked) {
-    return;
+    return undefined;
   }
   const project = state.getProjectById(picked.projectId);
   const agent = (state.agentsByProject.get(picked.projectId) ?? []).find(
     (a) => a.id === picked.agentId,
   );
-  if (project && agent) {
-    terminalManager.openAgentTerminal(project, agent);
+  if (!project || !agent) {
+    return undefined;
+  }
+  return { project, agent };
+}
+
+async function pickAndOpenAgentTerminal(
+  state: KeeraState,
+  terminalManager: KeeraTerminalManager,
+): Promise<void> {
+  const picked = await pickAgent(state, 'Select an agent to open its terminal');
+  if (picked) {
+    terminalManager.openAgentTerminal(picked.project, picked.agent);
   }
 }
 
