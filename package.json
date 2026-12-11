@@ -134,16 +134,10 @@
         "icon": "$(play)"
       },
       {
-        "command": "keera.browseAgentFiles",
-        "title": "Browse Agent Files",
-        "category": "Keera",
-        "icon": "$(files)"
-      },
-      {
         "command": "keera.switchAgentWorkspace",
         "title": "Switch Workspace to Agent",
         "category": "Keera",
-        "icon": "$(arrow-swap)"
+        "icon": "$(files)"
       },
       {
         "command": "keera.viewAgentGitChanges",
@@ -355,39 +349,29 @@
           "group": "1_manage"
         },
         {
-          "command": "keera.openAgentTerminal",
+          "command": "keera.viewAgentGitChanges",
           "when": "view == keera.agentsView && viewItem == keeraAgent",
           "group": "inline@1"
         },
         {
-          "command": "keera.browseAgentFiles",
+          "command": "keera.switchAgentWorkspace",
           "when": "view == keera.agentsView && viewItem == keeraAgent",
           "group": "inline@2"
         },
         {
-          "command": "keera.viewAgentGitChanges",
+          "command": "keera.openAgentFolder",
           "when": "view == keera.agentsView && viewItem == keeraAgent",
           "group": "inline@3"
         },
         {
-          "command": "keera.switchAgentWorkspace",
+          "command": "keera.restartAgentCli",
           "when": "view == keera.agentsView && viewItem == keeraAgent",
           "group": "inline@4"
         },
         {
-          "command": "keera.openAgentFolder",
-          "when": "view == keera.agentsView && viewItem == keeraAgent",
-          "group": "inline@5"
-        },
-        {
-          "command": "keera.restartAgentCli",
-          "when": "view == keera.agentsView && viewItem == keeraAgent",
-          "group": "inline@6"
-        },
-        {
           "command": "keera.deleteAgent",
           "when": "view == keera.agentsView && viewItem == keeraAgent",
-          "group": "inline@7"
+          "group": "inline@5"
         },
         {
           "command": "keera.runProjectCommand",
@@ -400,24 +384,19 @@
           "group": "1_manage@1"
         },
         {
-          "command": "keera.browseAgentFiles",
+          "command": "keera.viewAgentGitChanges",
           "when": "view == keera.agentsView && viewItem == keeraAgent",
           "group": "1_manage@2"
         },
         {
-          "command": "keera.viewAgentGitChanges",
+          "command": "keera.openAgentFolder",
           "when": "view == keera.agentsView && viewItem == keeraAgent",
           "group": "1_manage@3"
         },
         {
-          "command": "keera.openAgentFolder",
-          "when": "view == keera.agentsView && viewItem == keeraAgent",
-          "group": "1_manage@4"
-        },
-        {
           "command": "keera.deleteAgent",
           "when": "view == keera.agentsView && viewItem == keeraAgent",
-          "group": "1_manage@5"
+          "group": "1_manage@4"
         },
         {
           "command": "keera.answerQuestion",

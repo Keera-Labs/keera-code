@@ -1096,7 +1096,7 @@ describe('agentFiles', () => {
     assert.deepEqual(errors, [{ prefix: 'Failed to delete agent', error: apiError }]);
   });
 
-  it('registers inline browse-files, open-folder, and delete actions on keeraAgent in package.json', () => {
+  it('registers inline open-folder and delete actions on keeraAgent without terminal or browse-files buttons', () => {
     const manifestPath = path.resolve(process.cwd(), 'package.json');
     const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
       contributes: {
@@ -1108,7 +1108,7 @@ describe('agentFiles', () => {
     };
 
     const commandsById = new Map(manifest.contributes.commands.map((c) => [c.command, c]));
-    assert.equal(commandsById.get('keera.browseAgentFiles')?.icon, '$(files)');
+    assert.equal(commandsById.has('keera.browseAgentFiles'), false);
     assert.equal(commandsById.get('keera.openAgentFolder')?.icon, '$(folder-opened)');
     assert.equal(commandsById.get('keera.deleteAgent')?.icon, '$(trash)');
 
@@ -1120,7 +1120,8 @@ describe('agentFiles', () => {
       )
       .map((entry) => entry.command);
 
-    assert.ok(inlineAgentMenus.includes('keera.browseAgentFiles'));
+    assert.ok(!inlineAgentMenus.includes('keera.browseAgentFiles'));
+    assert.ok(!inlineAgentMenus.includes('keera.openAgentTerminal'));
     assert.ok(inlineAgentMenus.includes('keera.openAgentFolder'));
     assert.ok(inlineAgentMenus.includes('keera.deleteAgent'));
   });
@@ -1380,7 +1381,7 @@ describe('agentWorkspace', () => {
       (c) => c.command === SWITCH_AGENT_WORKSPACE_COMMAND,
     );
     assert.ok(command, 'package.json must declare keera.switchAgentWorkspace command');
-    assert.equal(command.icon, '$(arrow-swap)');
+    assert.equal(command.icon, '$(files)');
 
     const agentMenus = manifest.contributes.menus['view/item/context'].filter(
       (entry) => entry.when === 'view == keera.agentsView && viewItem == keeraAgent',
