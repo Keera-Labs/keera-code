@@ -6,6 +6,9 @@ import { KeeraAgent, KeeraProject } from './types';
 interface ManagedSession {
   terminal: vscode.Terminal;
   pty: KeeraPseudoterminal;
+  project?: KeeraProject;
+  agent?: KeeraAgent;
+  lastActiveSeq: number;
 }
 
 class KeeraPseudoterminal implements vscode.Pseudoterminal {
@@ -18,6 +21,7 @@ class KeeraPseudoterminal implements vscode.Pseudoterminal {
   private ws: WebSocket | null = null;
   private dimensions: vscode.TerminalDimensions | undefined;
   private closed = false;
+  private pendingInputs: string[] = [];
 
   constructor(
     private readonly wsUrl: string,
@@ -32,6 +36,7 @@ class KeeraPseudoterminal implements vscode.Pseudoterminal {
 
   public close(): void {
     this.closed = true;
+    this.pendingInputs = [];
     if (this.ws) {
       try {
         this.ws.close(1000, 'VS Code terminal closed');
@@ -48,6 +53,21 @@ class KeeraPseudoterminal implements vscode.Pseudoterminal {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(data);
     }
+  }
+
+  public sendInput(data: string): boolean {
+    if (this.closed) {
+      return false;
+    }
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(data);
+      return true;
+    }
+    if (!this.ws || this.ws.readyState === WebSocket.CONNECTING) {
+      this.pendingInputs.push(data);
+      return true;
+    }
+    return false;
   }
 
   public setDimensions(dimensions: vscode.TerminalDimensions): void {
@@ -75,6 +95,7 @@ class KeeraPseudoterminal implements vscode.Pseudoterminal {
       if (this.dimensions) {
         this.sendResize(this.dimensions);
       }
+      this.flushPendingInputs();
     });
 
     ws.on('message', (data: RawData, isBinary: boolean) => {
@@ -145,6 +166,18 @@ class KeeraPseudoterminal implements vscode.Pseudoterminal {
     }
   }
 
+  private flushPendingInputs(): void {
+    if (this.closed || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    while (this.pendingInputs.length > 0) {
+      const next = this.pendingInputs.shift();
+      if (next !== undefined) {
+        this.ws.send(next);
+      }
+    }
+  }
+
   private sendResize(dimensions: vscode.TerminalDimensions): void {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(
@@ -164,6 +197,8 @@ export class KeeraTerminalManager implements vscode.Disposable {
   private readonly sessionsChangeEmitter = new vscode.EventEmitter<void>();
   public readonly onDidChangeSessions: vscode.Event<void> = this.sessionsChangeEmitter.event;
   private readonly closeSubscription: vscode.Disposable;
+  private readonly activeTerminalSubscription: vscode.Disposable;
+  private activeSequence = 0;
 
   constructor(
     private readonly getServerUrl: () => string,
@@ -178,12 +213,26 @@ export class KeeraTerminalManager implements vscode.Disposable {
         }
       }
     });
+    this.activeTerminalSubscription = vscode.window.onDidChangeActiveTerminal((activeTerminal) => {
+      if (!activeTerminal) {
+        return;
+      }
+      for (const session of this.sessions.values()) {
+        if (session.terminal === activeTerminal) {
+          session.lastActiveSeq = ++this.activeSequence;
+          break;
+        }
+      }
+    });
   }
 
   public openAgentTerminal(project: KeeraProject, agent: KeeraAgent): void {
     const key = `agent:${agent.id}`;
     const existing = this.sessions.get(key);
     if (existing) {
+      existing.project = project;
+      existing.agent = agent;
+      existing.lastActiveSeq = ++this.activeSequence;
       existing.terminal.show();
       return;
     }
@@ -202,7 +251,13 @@ export class KeeraTerminalManager implements vscode.Disposable {
       iconPath: new vscode.ThemeIcon('hubot'),
     });
 
-    this.sessions.set(key, { terminal, pty });
+    this.sessions.set(key, {
+      terminal,
+      pty,
+      project,
+      agent,
+      lastActiveSeq: ++this.activeSequence,
+    });
     this.sessionsChangeEmitter.fire();
     terminal.show();
   }
@@ -211,6 +266,7 @@ export class KeeraTerminalManager implements vscode.Disposable {
     const key = 'engineering-manager';
     const existing = this.sessions.get(key);
     if (existing) {
+      existing.lastActiveSeq = ++this.activeSequence;
       existing.terminal.show();
       return;
     }
@@ -224,13 +280,53 @@ export class KeeraTerminalManager implements vscode.Disposable {
       iconPath: new vscode.ThemeIcon('organization'),
     });
 
-    this.sessions.set(key, { terminal, pty });
+    this.sessions.set(key, {
+      terminal,
+      pty,
+      lastActiveSeq: ++this.activeSequence,
+    });
     this.sessionsChangeEmitter.fire();
     terminal.show();
   }
 
   public isEngineeringManagerOpen(): boolean {
     return this.sessions.has('engineering-manager');
+  }
+
+  public getTargetAgentSession(): { project: KeeraProject; agent: KeeraAgent } | undefined {
+    const activeTerminal = vscode.window.activeTerminal;
+    if (activeTerminal) {
+      for (const session of this.sessions.values()) {
+        if (session.terminal === activeTerminal && session.project && session.agent) {
+          return { project: session.project, agent: session.agent };
+        }
+      }
+    }
+
+    let best: ManagedSession | undefined;
+    for (const session of this.sessions.values()) {
+      if (!session.project || !session.agent) {
+        continue;
+      }
+      if (!best || session.lastActiveSeq > best.lastActiveSeq) {
+        best = session;
+      }
+    }
+
+    if (best?.project && best.agent) {
+      return { project: best.project, agent: best.agent };
+    }
+    return undefined;
+  }
+
+  public sendInputToAgent(agentId: number, data: string): boolean {
+    const session = this.sessions.get(`agent:${agentId}`);
+    if (!session) {
+      return false;
+    }
+    session.lastActiveSeq = ++this.activeSequence;
+    session.terminal.show(false);
+    return session.pty.sendInput(data);
   }
 
   public restartAgentCli(agentId: number): boolean {
@@ -245,6 +341,7 @@ export class KeeraTerminalManager implements vscode.Disposable {
 
   public dispose(): void {
     this.closeSubscription.dispose();
+    this.activeTerminalSubscription.dispose();
     for (const session of this.sessions.values()) {
       session.terminal.dispose();
     }

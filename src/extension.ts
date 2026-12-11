@@ -16,6 +16,11 @@ import {
   readGitFileAtRef,
   VIEW_AGENT_GIT_CHANGES_COMMAND,
 } from './agentGitChanges';
+import {
+  AgentTarget,
+  REFERENCE_SELECTION_COMMAND,
+  referenceSelectionInAgent,
+} from './codeReference';
 import { getKeeraConfig, isLoopbackHost, validateServerUrl } from './config';
 import { ENGINEERING_MANAGER_VIEW_ID } from './engineeringManager';
 import { KeeraClient } from './keeraClient';
@@ -339,6 +344,65 @@ export function activate(context: vscode.ExtensionContext): void {
         return;
       }
       void pickAndOpenAgentTerminal(state, terminalManager);
+    }),
+
+    vscode.commands.registerCommand(REFERENCE_SELECTION_COMMAND, async () => {
+      await referenceSelectionInAgent({
+        getActiveEditor: () => {
+          const editor = vscode.window.activeTextEditor;
+          if (!editor) {
+            return undefined;
+          }
+          const sel = editor.selection;
+          return {
+            uriScheme: editor.document.uri.scheme,
+            fsPath: editor.document.uri.fsPath,
+            isUntitled: editor.document.isUntitled,
+            selection: {
+              startLine: sel.start.line,
+              startCharacter: sel.start.character,
+              endLine: sel.end.line,
+              endCharacter: sel.end.character,
+            },
+          };
+        },
+        getActiveAgentTarget: () => {
+          const target = terminalManager.getTargetAgentSession();
+          if (!target) {
+            return undefined;
+          }
+          const freshProject = state.getProjectById(target.project.id) ?? target.project;
+          const freshAgent =
+            (state.agentsByProject.get(freshProject.id) ?? []).find(
+              (a) => a.id === target.agent.id,
+            ) ?? target.agent;
+          return { project: freshProject, agent: freshAgent };
+        },
+        listAvailableAgents: () => listAgentTargets(state),
+        isConnected: () => state.connected,
+        pickAgent: async (candidates) => {
+          const picked = await vscode.window.showQuickPick(
+            candidates.map((candidate) => ({
+              label: candidate.agent.name,
+              description: `${candidate.project.name} · ${candidate.agent.status}`,
+              target: candidate,
+            })),
+            { placeHolder: 'Select an agent to send the code reference to' },
+          );
+          return picked?.target;
+        },
+        openAgentTerminal: (project, agent) => {
+          terminalManager.openAgentTerminal(project, agent);
+        },
+        sendInputToAgent: (agentId, text) => terminalManager.sendInputToAgent(agentId, text),
+        getWorktrees: (projectId) => state.getWorktreesForProject(projectId),
+        showWarning: (message) => {
+          vscode.window.showWarningMessage(message);
+        },
+        showInfo: (message) => {
+          vscode.window.showInformationMessage(message);
+        },
+      });
     }),
 
     vscode.commands.registerCommand('keera.restartAgentCli', (node?: AgentNode) => {
@@ -680,6 +744,27 @@ function warnIfInsecureRemoteUrl(serverUrl: string): void {
   } catch {
     // Handled elsewhere
   }
+}
+
+function listAgentTargets(state: KeeraState): AgentTarget[] {
+  const activeProjectId = state.activeProjectId;
+  const orderedProjects = [...state.projects].sort((a, b) => {
+    if (a.id === activeProjectId && b.id !== activeProjectId) {
+      return -1;
+    }
+    if (b.id === activeProjectId && a.id !== activeProjectId) {
+      return 1;
+    }
+    return 0;
+  });
+
+  const targets: AgentTarget[] = [];
+  for (const project of orderedProjects) {
+    for (const agent of state.agentsByProject.get(project.id) ?? []) {
+      targets.push({ project, agent });
+    }
+  }
+  return targets;
 }
 
 async function pickAndOpenAgentTerminal(
