@@ -1,3 +1,4 @@
+import { expandAndResolvePath, ValidAgentDirectoryResult } from './agentFolder';
 import { KeeraAgent, KeeraCommand, KeeraProject } from './types';
 
 export const RUN_PROJECT_COMMAND_ID = 'keera.runProjectCommand';
@@ -21,8 +22,27 @@ export interface AgentTargetPickItem {
   target: AgentTerminalTarget;
 }
 
+export interface WorktreeShellExecutionRequest {
+  target: AgentTerminalTarget;
+  command: KeeraCommand;
+  cwd: string;
+  shellCommand: string;
+}
+
+export interface WorktreeShellTerminalDescriptor {
+  name: string;
+  cwd: string;
+  env: Record<string, string>;
+}
+
 export type ExecuteProjectCommandResult =
-  | { status: 'executed'; command: KeeraCommand; target: AgentTerminalTarget; payload: string }
+  | {
+      status: 'executed';
+      command: KeeraCommand;
+      target: AgentTerminalTarget;
+      cwd: string;
+      payload: string;
+    }
   | { status: 'empty'; target: AgentTerminalTarget }
   | { status: 'no_target' }
   | { status: 'cancelled' }
@@ -36,24 +56,130 @@ export interface ExecuteProjectCommandOptions {
   pickTarget: (
     items: readonly AgentTargetPickItem[],
   ) => PromiseLike<AgentTargetPickItem | undefined> | AgentTargetPickItem | undefined;
+  resolveWorktreeDirectory: (
+    target: AgentTerminalTarget,
+  ) => Promise<ValidAgentDirectoryResult> | ValidAgentDirectoryResult;
   listCommands: (projectId: number) => Promise<readonly KeeraCommand[]>;
   pickCommand: (
     items: readonly ProjectCommandPickItem[],
     target: AgentTerminalTarget,
   ) => PromiseLike<ProjectCommandPickItem | undefined> | ProjectCommandPickItem | undefined;
-  runInAgentTerminal: (target: AgentTerminalTarget, payload: string) => void | Promise<void>;
+  runInWorktreeShell: (request: WorktreeShellExecutionRequest) => void | Promise<void>;
   showInfo: (message: string) => void;
   showWarning: (message: string) => void;
   showError: (prefix: string, error: unknown) => void;
 }
 
-export function formatTerminalCommand(rawCommand: string): string {
-  const trimmed = rawCommand.trim();
-  if (!trimmed) {
+function hasUnescapedTrailingBackslash(line: string): boolean {
+  const trimmedRight = line.replace(/[ \t]+$/, '');
+  let trailingSlashes = 0;
+  for (let i = trimmedRight.length - 1; i >= 0 && trimmedRight[i] === '\\'; i -= 1) {
+    trailingSlashes += 1;
+  }
+  return trailingSlashes % 2 === 1;
+}
+
+function stripTrailingBackslash(line: string): { text: string; hadSpaceBefore: boolean } {
+  const trimmedRight = line.replace(/[ \t]+$/, '');
+  const withoutSlash = trimmedRight.slice(0, -1);
+  const hadSpaceBefore = /[ \t]$/.test(withoutSlash);
+  return {
+    text: withoutSlash.replace(/[ \t]+$/, ''),
+    hadSpaceBefore,
+  };
+}
+
+function endsWithShellContinuationOperator(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed || trimmed.startsWith('#')) {
+    return false;
+  }
+  return /(?:&&|\|\||\|&|\|)$/.test(trimmed);
+}
+
+function startsWithShellContinuationOperator(line: string): boolean {
+  const trimmed = line.trim();
+  return /^(?:&&|\|\||\|&|\||;)/.test(trimmed);
+}
+
+export function formatShellCommand(rawCommand: string): string {
+  const normalized = rawCommand.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+  if (!normalized) {
     throw new Error('Command text is empty.');
   }
-  const normalized = trimmed.replace(/\r\n/g, '\r').replace(/\n/g, '\r');
-  return `${normalized}\r`;
+
+  const rawLines = normalized.split('\n');
+  const logicalLines: string[] = [];
+  let pendingBackslash: { hadSpaceBefore: boolean } | null = null;
+  let pendingOperator = false;
+
+  for (const rawLine of rawLines) {
+    if (!rawLine.trim()) {
+      continue;
+    }
+
+    const hasContinuationSlash = hasUnescapedTrailingBackslash(rawLine);
+    const stripped = hasContinuationSlash
+      ? stripTrailingBackslash(rawLine)
+      : { text: rawLine.replace(/[ \t]+$/, ''), hadSpaceBefore: false };
+    const currentText = stripped.text.trimStart();
+    const hadLeadingSpace = /^[ \t]/.test(rawLine);
+
+    if (pendingBackslash !== null && logicalLines.length > 0) {
+      const separator = pendingBackslash.hadSpaceBefore || hadLeadingSpace ? ' ' : '';
+      logicalLines[logicalLines.length - 1] += `${separator}${currentText}`;
+    } else if (
+      (pendingOperator || startsWithShellContinuationOperator(currentText)) &&
+      logicalLines.length > 0 &&
+      !logicalLines[logicalLines.length - 1].trimStart().startsWith('#')
+    ) {
+      logicalLines[logicalLines.length - 1] += ` ${currentText}`;
+    } else {
+      logicalLines.push(currentText);
+    }
+
+    if (hasContinuationSlash) {
+      pendingBackslash = { hadSpaceBefore: stripped.hadSpaceBefore };
+      pendingOperator = false;
+    } else {
+      pendingBackslash = null;
+      pendingOperator = endsWithShellContinuationOperator(logicalLines[logicalLines.length - 1]);
+    }
+  }
+
+  const result = logicalLines.join('\n').trim();
+  if (!result) {
+    throw new Error('Command text is empty.');
+  }
+  return result;
+}
+
+export function buildWorktreeShellTerminalDescriptor(
+  target: AgentTerminalTarget,
+  command: Pick<KeeraCommand, 'label' | 'command'>,
+  cwd: string,
+  homeDir?: string,
+): WorktreeShellTerminalDescriptor {
+  const commandName =
+    command.label.trim() ||
+    command.command.replace(/\s+/g, ' ').trim().slice(0, 40) ||
+    'Command';
+  const env: Record<string, string> = {
+    KEERA_WORKTREE: cwd,
+    KEERA_AGENT_ID: String(target.agent.id),
+  };
+  const projectRoot = target.project.path?.trim()
+    ? expandAndResolvePath(target.project.path, homeDir)
+    : '';
+  if (projectRoot) {
+    env.KEERA_PROJECT_ROOT = projectRoot;
+  }
+
+  return {
+    name: `Keera: ${commandName} (${target.agent.name})`,
+    cwd,
+    env,
+  };
 }
 
 export function buildCommandQuickPickItems(
@@ -80,12 +206,13 @@ export function buildCommandQuickPickItems(
       metaParts.push('running');
     }
 
+    const preview = command.command.replace(/\s+/g, ' ').trim();
     const detail = command.description
-      ? `$ ${command.command} — ${command.description}`
-      : `$ ${command.command}`;
+      ? `$ ${preview} — ${command.description}`
+      : `$ ${preview}`;
 
     return {
-      label: `${icon} ${command.label || command.command}`,
+      label: `${icon} ${command.label || preview}`,
       description: metaParts.length > 0 ? metaParts.join(' · ') : undefined,
       detail,
       command,
@@ -138,6 +265,19 @@ export async function executeProjectCommandFlow(
     target = pickedTarget.target;
   }
 
+  let directoryResult: ValidAgentDirectoryResult;
+  try {
+    directoryResult = await options.resolveWorktreeDirectory(target);
+  } catch (error) {
+    options.showError('Failed to resolve agent worktree directory', error);
+    return { status: 'error' };
+  }
+
+  if (!directoryResult.ok) {
+    options.showError('Failed to resolve agent worktree directory', new Error(directoryResult.error));
+    return { status: 'error' };
+  }
+
   let commands: readonly KeeraCommand[];
   try {
     commands = await options.listCommands(target.project.id);
@@ -163,14 +303,19 @@ export async function executeProjectCommandFlow(
 
   let payload: string;
   try {
-    payload = formatTerminalCommand(pickedCommand.command.command);
+    payload = formatShellCommand(pickedCommand.command.command);
   } catch (error) {
     options.showError('Invalid project command', error);
     return { status: 'error' };
   }
 
   try {
-    await options.runInAgentTerminal(target, payload);
+    await options.runInWorktreeShell({
+      target,
+      command: pickedCommand.command,
+      cwd: directoryResult.path,
+      shellCommand: payload,
+    });
   } catch (error) {
     options.showError('Failed to run project command', error);
     return { status: 'error' };
@@ -180,6 +325,7 @@ export async function executeProjectCommandFlow(
     status: 'executed',
     command: pickedCommand.command,
     target,
+    cwd: directoryResult.path,
     payload,
   };
 }

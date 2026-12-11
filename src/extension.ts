@@ -5,6 +5,7 @@ import { confirmAndDeleteAgent } from './agentFiles';
 import {
   AgentClickHandler,
   openAgentDirectory,
+  resolveValidAgentDirectory,
 } from './agentFolder';
 import {
   AGENT_GIT_CHANGES_VIEW_ID,
@@ -627,18 +628,24 @@ export function activate(context: vscode.ExtensionContext): void {
         pickTarget: (items) =>
           vscode.window.showQuickPick(items, {
             title: 'Run Keera Project Command',
-            placeHolder: 'Select an agent terminal to run a project command in',
+            placeHolder: 'Select an agent worktree to run a project command in',
+          }),
+        resolveWorktreeDirectory: (target) =>
+          resolveValidAgentDirectory({
+            agent: target.agent,
+            project: target.project,
+            getWorktrees: () => state.getWorktreesForProject(target.project.id),
           }),
         listCommands: (projectId) => client.listCommands(projectId),
         pickCommand: (items, target) =>
           vscode.window.showQuickPick(items, {
             title: `Project Commands — ${target.agent.name} (${target.project.name})`,
-            placeHolder: `Select a command to run in ${target.agent.name}'s terminal`,
+            placeHolder: `Select a command to run in ${target.agent.name}'s worktree shell`,
             matchOnDescription: true,
             matchOnDetail: true,
           }),
-        runInAgentTerminal: (target, payload) => {
-          terminalManager.runCommandInAgentTerminal(target.project, target.agent, payload);
+        runInWorktreeShell: (request) => {
+          terminalManager.runCommandInWorktreeShell(request);
         },
         showInfo: (message) => {
           vscode.window.showInformationMessage(message);

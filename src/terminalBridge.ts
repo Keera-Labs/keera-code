@@ -1,7 +1,11 @@
 import * as vscode from 'vscode';
 import WebSocket, { RawData } from 'ws';
 import { buildWebSocketUrl } from './config';
-import { AgentTerminalTarget } from './projectCommands';
+import {
+  AgentTerminalTarget,
+  buildWorktreeShellTerminalDescriptor,
+  WorktreeShellExecutionRequest,
+} from './projectCommands';
 import { KeeraAgent, KeeraProject } from './types';
 
 interface ManagedSession {
@@ -194,6 +198,7 @@ class KeeraPseudoterminal implements vscode.Pseudoterminal {
 
 export class KeeraTerminalManager implements vscode.Disposable {
   private readonly sessions = new Map<string, ManagedSession>();
+  private readonly commandTerminals = new Map<vscode.Terminal, AgentTerminalTarget>();
   private readonly sessionsChangeEmitter = new vscode.EventEmitter<void>();
   public readonly onDidChangeSessions: vscode.Event<void> = this.sessionsChangeEmitter.event;
   private readonly closeSubscription: vscode.Disposable;
@@ -205,12 +210,19 @@ export class KeeraTerminalManager implements vscode.Disposable {
     private readonly onAgentEvent: () => void,
   ) {
     this.closeSubscription = vscode.window.onDidCloseTerminal((closedTerminal) => {
+      let changed = false;
       for (const [key, session] of this.sessions.entries()) {
         if (session.terminal === closedTerminal) {
           this.sessions.delete(key);
-          this.sessionsChangeEmitter.fire();
+          changed = true;
           break;
         }
+      }
+      if (this.commandTerminals.delete(closedTerminal)) {
+        changed = true;
+      }
+      if (changed) {
+        this.sessionsChangeEmitter.fire();
       }
     });
     this.activeTerminalSubscription = vscode.window.onDidChangeActiveTerminal((activeTerminal) => {
@@ -341,7 +353,7 @@ export class KeeraTerminalManager implements vscode.Disposable {
         return session.agentTarget;
       }
     }
-    return undefined;
+    return this.commandTerminals.get(terminal);
   }
 
   public getActiveAgentSession(): AgentTerminalTarget | undefined {
@@ -358,18 +370,23 @@ export class KeeraTerminalManager implements vscode.Disposable {
     return ids;
   }
 
-  public runCommandInAgentTerminal(
-    project: KeeraProject,
-    agent: KeeraAgent,
-    commandPayload: string,
-  ): void {
-    this.openAgentTerminal(project, agent);
-    const session = this.sessions.get(`agent:${agent.id}`);
-    if (!session) {
-      return;
-    }
-    session.pty.sendInput(commandPayload);
-    session.terminal.show();
+  public runCommandInWorktreeShell(request: WorktreeShellExecutionRequest): vscode.Terminal {
+    const descriptor = buildWorktreeShellTerminalDescriptor(
+      request.target,
+      request.command,
+      request.cwd,
+    );
+    const terminal = vscode.window.createTerminal({
+      name: descriptor.name,
+      cwd: descriptor.cwd,
+      env: descriptor.env,
+      iconPath: new vscode.ThemeIcon('terminal'),
+    });
+    this.commandTerminals.set(terminal, request.target);
+    this.sessionsChangeEmitter.fire();
+    terminal.show(false);
+    terminal.sendText(request.shellCommand, true);
+    return terminal;
   }
 
   public dispose(): void {
@@ -379,6 +396,10 @@ export class KeeraTerminalManager implements vscode.Disposable {
       session.terminal.dispose();
     }
     this.sessions.clear();
+    for (const terminal of this.commandTerminals.keys()) {
+      terminal.dispose();
+    }
+    this.commandTerminals.clear();
     this.sessionsChangeEmitter.dispose();
   }
 }
