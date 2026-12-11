@@ -74,9 +74,11 @@ import {
   AgentTerminalTarget,
   buildAgentTargetPickItems,
   buildCommandQuickPickItems,
+  buildWorktreeShellTerminalDescriptor,
   executeProjectCommandFlow,
-  formatTerminalCommand,
+  formatShellCommand,
   RUN_PROJECT_COMMAND_ID,
+  WorktreeShellExecutionRequest,
 } from '../src/projectCommands';
 import {
   filterSidebarProjects,
@@ -2510,21 +2512,92 @@ describe('projectCommands', () => {
     },
   ];
 
-  it('formats commands for PTY execution and rejects blank commands', () => {
-    assert.equal(formatTerminalCommand('  npm test  '), 'npm test\r');
-    assert.equal(formatTerminalCommand('echo a\r\necho b\n'), 'echo a\recho b\r');
-    assert.throws(() => formatTerminalCommand('   \n  '), /Command text is empty/);
+  it('formats multiline shell commands with backslash continuations and leading operators cleanly', () => {
+    assert.equal(formatShellCommand('  npm test  '), 'npm test');
+    assert.equal(formatShellCommand('export PORT=8001\r\n./alata serve --port=$PORT\n'), 'export PORT=8001\n./alata serve --port=$PORT');
+
+    const reportedCommand = [
+      'MAIN=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")',
+      '        && rm -rf .venv && ln -s "$MAIN/.venv" .venv \\',
+      '        && cp "$MAIN/.env" .env',
+      '        && cp "$MAIN/service.json" ./service.json \\',
+      '        && PYTHONPATH=. ./alata migrate',
+      '        && PYTHONPATH=. ./alata serve --port=8001',
+    ].join('\n');
+
+    assert.equal(
+      formatShellCommand(reportedCommand),
+      'MAIN=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)") && rm -rf .venv && ln -s "$MAIN/.venv" .venv && cp "$MAIN/.env" .env && cp "$MAIN/service.json" ./service.json && PYTHONPATH=. ./alata migrate && PYTHONPATH=. ./alata serve --port=8001',
+    );
+
+    assert.equal(
+      formatShellCommand('npm install &&\n  npm run build ||\n  echo failed'),
+      'npm install && npm run build || echo failed',
+    );
+    assert.equal(
+      formatShellCommand('echo foo \\   \n  --bar'),
+      'echo foo --bar',
+    );
+    assert.equal(
+      formatShellCommand('echo hel\\\nlo'),
+      'echo hello',
+    );
+    assert.equal(
+      formatShellCommand('echo \\\\\necho done'),
+      'echo \\\\\necho done',
+    );
+    assert.throws(() => formatShellCommand('   \n  '), /Command text is empty/);
   });
 
-  it('builds command quick-pick items with icons, metadata, and command preview', () => {
-    const items = buildCommandQuickPickItems(sampleCommands);
-    assert.equal(items.length, 2);
+  it('builds worktree shell terminal descriptors with worktree cwd and Keera env vars', () => {
+    const agent = makeAgent(42, 'Backend Engineer');
+    const descriptor = buildWorktreeShellTerminalDescriptor(
+      { project: sampleProject, agent },
+      sampleCommands[0],
+      '/workspace/code-plugin/.claude/worktrees/agent-42',
+    );
+    assert.equal(descriptor.name, 'Keera: Run Tests (Backend Engineer)');
+    assert.equal(descriptor.cwd, '/workspace/code-plugin/.claude/worktrees/agent-42');
+    assert.deepEqual(descriptor.env, {
+      KEERA_PROJECT_ROOT: '/workspace/code-plugin',
+      KEERA_WORKTREE: '/workspace/code-plugin/.claude/worktrees/agent-42',
+      KEERA_AGENT_ID: '42',
+    });
+
+    const fallbackDescriptor = buildWorktreeShellTerminalDescriptor(
+      { project: sampleProject, agent },
+      { label: '', command: 'echo hello\n  && echo world' },
+      '/workspace/code-plugin/.claude/worktrees/agent-42',
+    );
+    assert.equal(fallbackDescriptor.name, 'Keera: echo hello && echo world (Backend Engineer)');
+  });
+
+  it('builds command quick-pick items with icons, metadata, and single-line command preview', () => {
+    const items = buildCommandQuickPickItems([
+      ...sampleCommands,
+      {
+        id: 3,
+        project_id: 7,
+        label: 'Serve',
+        command: 'PYTHONPATH=. ./alata migrate \\\n  && PYTHONPATH=. ./alata serve --port=8001',
+        description: 'Run dev server',
+        category: 'Dev',
+        shortcut: '',
+        kind: 'run',
+        run: null,
+      },
+    ]);
+    assert.equal(items.length, 3);
     assert.equal(items[0].label, '$(play) Run Tests');
     assert.equal(items[0].description, 'Test · Cmd+T');
     assert.equal(items[0].detail, '$ npm test — Execute unit tests');
     assert.equal(items[1].label, '$(tools) Install Deps');
     assert.equal(items[1].description, 'Setup · setup');
     assert.equal(items[1].detail, '$ npm install');
+    assert.equal(
+      items[2].detail,
+      '$ PYTHONPATH=. ./alata migrate \\ && PYTHONPATH=. ./alata serve --port=8001 — Run dev server',
+    );
   });
 
   it('prioritizes agents with open terminals when picking a target', () => {
@@ -2545,11 +2618,25 @@ describe('projectCommands', () => {
     assert.doesNotMatch(items[1].description, /terminal open/);
   });
 
-  it('runs a selected project command directly in the active agent terminal', async () => {
+  it('runs a selected multiline project command in a worktree shell instead of the agent chat PTY', async () => {
     const agent = makeAgent(11, 'Commands Engineer');
     const target: AgentTerminalTarget = { project: sampleProject, agent };
-    const executed: Array<{ agentId: number; payload: string }> = [];
+    const worktreePath = '/workspace/code-plugin/.claude/worktrees/agent-11';
+    const executed: WorktreeShellExecutionRequest[] = [];
     let targetPickerCalled = false;
+
+    const multilineCommand: KeeraCommand = {
+      id: 9,
+      project_id: 7,
+      label: 'Start Server',
+      command:
+        'MAIN=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")\n  && cp "$MAIN/.env" .env \\\n  && PYTHONPATH=. ./alata serve --port=8001',
+      description: 'Setup and start server',
+      category: 'Dev',
+      shortcut: '',
+      kind: 'run',
+      run: null,
+    };
 
     const result = await executeProjectCommandFlow({
       activeTerminalTarget: target,
@@ -2558,10 +2645,15 @@ describe('projectCommands', () => {
         targetPickerCalled = true;
         return undefined;
       },
-      listCommands: async () => sampleCommands,
+      resolveWorktreeDirectory: async () => ({
+        ok: true,
+        path: worktreePath,
+        source: 'worktree',
+      }),
+      listCommands: async () => [multilineCommand],
       pickCommand: (items) => items[0],
-      runInAgentTerminal: (resolvedTarget, payload) => {
-        executed.push({ agentId: resolvedTarget.agent.id, payload });
+      runInWorktreeShell: (request) => {
+        executed.push(request);
       },
       showInfo: () => {},
       showWarning: () => {},
@@ -2570,22 +2662,35 @@ describe('projectCommands', () => {
 
     assert.equal(targetPickerCalled, false);
     assert.equal(result.status, 'executed');
-    assert.deepEqual(executed, [{ agentId: 11, payload: 'npm test\r' }]);
+    assert.equal(result.cwd, worktreePath);
+    assert.equal(executed.length, 1);
+    assert.equal(executed[0].target.agent.id, 11);
+    assert.equal(executed[0].cwd, worktreePath);
+    assert.equal(
+      executed[0].shellCommand,
+      'MAIN=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)") && cp "$MAIN/.env" .env && PYTHONPATH=. ./alata serve --port=8001',
+    );
   });
 
-  it('handles empty commands, missing agent targets, cancellations, and API errors cleanly', async () => {
+  it('handles missing worktree directories, empty commands, missing targets, cancellations, and API errors cleanly', async () => {
     const agent = makeAgent(12, 'Engineer');
     const target: AgentTerminalTarget = { project: sampleProject, agent };
     const infos: string[] = [];
     const warnings: string[] = [];
     const errors: string[] = [];
+    const validDir = async () => ({
+      ok: true as const,
+      path: '/workspace/code-plugin/.claude/worktrees/agent-12',
+      source: 'worktree' as const,
+    });
 
     const noTargetResult = await executeProjectCommandFlow({
       getAvailableTargets: () => [],
       pickTarget: () => undefined,
+      resolveWorktreeDirectory: validDir,
       listCommands: async () => sampleCommands,
       pickCommand: (items) => items[0],
-      runInAgentTerminal: () => {},
+      runInWorktreeShell: () => {},
       showInfo: (m) => infos.push(m),
       showWarning: (m) => warnings.push(m),
       showError: (prefix, err) => errors.push(`${prefix}: ${String(err)}`),
@@ -2593,13 +2698,41 @@ describe('projectCommands', () => {
     assert.equal(noTargetResult.status, 'no_target');
     assert.equal(warnings.length, 1);
 
+    let listCommandsCalledForMissingDir = false;
+    const missingDirResult = await executeProjectCommandFlow({
+      explicitTarget: target,
+      getAvailableTargets: () => [target],
+      pickTarget: () => undefined,
+      resolveWorktreeDirectory: async () => ({
+        ok: false,
+        error: 'Worktree directory does not exist on disk: /missing/worktree',
+      }),
+      listCommands: async () => {
+        listCommandsCalledForMissingDir = true;
+        return sampleCommands;
+      },
+      pickCommand: (items) => items[0],
+      runInWorktreeShell: () => {},
+      showInfo: (m) => infos.push(m),
+      showWarning: (m) => warnings.push(m),
+      showError: (prefix, err) =>
+        errors.push(`${prefix}: ${err instanceof Error ? err.message : String(err)}`),
+    });
+    assert.equal(missingDirResult.status, 'error');
+    assert.equal(listCommandsCalledForMissingDir, false);
+    assert.match(
+      errors[0],
+      /Failed to resolve agent worktree directory: Worktree directory does not exist on disk/,
+    );
+
     const emptyResult = await executeProjectCommandFlow({
       explicitTarget: target,
       getAvailableTargets: () => [target],
       pickTarget: () => undefined,
+      resolveWorktreeDirectory: validDir,
       listCommands: async () => [],
       pickCommand: (items) => items[0],
-      runInAgentTerminal: () => {},
+      runInWorktreeShell: () => {},
       showInfo: (m) => infos.push(m),
       showWarning: (m) => warnings.push(m),
       showError: (prefix, err) => errors.push(`${prefix}: ${String(err)}`),
@@ -2611,25 +2744,28 @@ describe('projectCommands', () => {
       explicitTarget: target,
       getAvailableTargets: () => [target],
       pickTarget: () => undefined,
+      resolveWorktreeDirectory: validDir,
       listCommands: async () => {
         throw new KeeraApiError('Server offline', 0);
       },
       pickCommand: (items) => items[0],
-      runInAgentTerminal: () => {},
+      runInWorktreeShell: () => {},
       showInfo: (m) => infos.push(m),
       showWarning: (m) => warnings.push(m),
-      showError: (prefix, err) => errors.push(`${prefix}: ${err instanceof Error ? err.message : String(err)}`),
+      showError: (prefix, err) =>
+        errors.push(`${prefix}: ${err instanceof Error ? err.message : String(err)}`),
     });
     assert.equal(errorResult.status, 'error');
-    assert.match(errors[0], /Failed to load project commands: Server offline/);
+    assert.match(errors[1], /Failed to load project commands: Server offline/);
 
     const cancelledResult = await executeProjectCommandFlow({
       explicitTarget: target,
       getAvailableTargets: () => [target],
       pickTarget: () => undefined,
+      resolveWorktreeDirectory: validDir,
       listCommands: async () => sampleCommands,
       pickCommand: () => undefined,
-      runInAgentTerminal: () => {},
+      runInWorktreeShell: () => {},
       showInfo: (m) => infos.push(m),
       showWarning: (m) => warnings.push(m),
       showError: (prefix, err) => errors.push(`${prefix}: ${String(err)}`),
