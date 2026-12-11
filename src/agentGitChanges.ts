@@ -8,7 +8,14 @@ export const KEERA_GIT_SCHEME = 'keera-git';
 export const VIEW_AGENT_GIT_CHANGES_COMMAND = 'keera.viewAgentGitChanges';
 
 const GIT_MAX_BUFFER_BYTES = 10 * 1024 * 1024;
-const BASE_BRANCH_CANDIDATES = ['origin/main', 'main', 'origin/master', 'master'];
+const FALLBACK_BASE_BRANCHES = [
+  'origin/main',
+  'main',
+  'origin/dev',
+  'dev',
+  'origin/master',
+  'master',
+];
 
 export type GitChangeKind =
   | 'added'
@@ -19,17 +26,10 @@ export type GitChangeKind =
   | 'untracked'
   | 'unmerged';
 
-export type GitChangeScope = 'working_tree' | 'committed';
-
 export interface GitFileChange {
   path: string;
   originalPath?: string;
   kind: GitChangeKind;
-  indexStatus: string;
-  worktreeStatus: string;
-  staged: boolean;
-  unstaged: boolean;
-  scope: GitChangeScope;
   baseRef?: string;
   baseLabel?: string;
 }
@@ -40,8 +40,8 @@ export type GitChangesSummary =
       repoRoot: string;
       branch: string | null;
       baseBranch: string | null;
-      workingTreeChanges: GitFileChange[];
-      committedChanges: GitFileChange[];
+      baseCommit: string | null;
+      changes: GitFileChange[];
     }
   | {
       ok: false;
@@ -55,6 +55,11 @@ export interface GitExecResult {
 
 export type GitExecFn = (args: string[], cwd: string) => Promise<GitExecResult>;
 
+export interface InspectGitChangesOptions {
+  workspaceDir?: string;
+  execGit?: GitExecFn;
+}
+
 export interface GitContentQuery {
   repoRoot: string;
   ref: string;
@@ -66,9 +71,33 @@ export type DiffSideSpec =
   | { type: 'file'; absPath: string }
   | { type: 'git'; repoRoot: string; ref: string; filePath: string; empty: boolean };
 
-export type AgentChangeOpenSpec =
-  | { action: 'open'; absPath: string }
-  | { action: 'diff'; left: DiffSideSpec; right: DiffSideSpec; title: string };
+export interface DiffEntryDescriptor {
+  labelAbsPath: string;
+  left: DiffSideSpec;
+  right: DiffSideSpec;
+  title: string;
+}
+
+export interface PresentAgentGitChangesOptions {
+  agentName: string;
+  summary: GitChangesSummary;
+  openMultiDiff: (title: string, entries: DiffEntryDescriptor[]) => Promise<void>;
+  openSingleDiff: (entry: DiffEntryDescriptor) => Promise<void>;
+  pickChange: (
+    changes: GitFileChange[],
+    title: string,
+    placeHolder: string,
+  ) => Promise<GitFileChange | undefined>;
+  showInfo: (message: string) => void;
+  showWarning: (message: string) => void;
+}
+
+export type PresentAgentGitChangesResult =
+  | { status: 'error' }
+  | { status: 'empty' }
+  | { status: 'opened_multi_diff'; count: number }
+  | { status: 'opened_single_diff'; count: number }
+  | { status: 'cancelled' };
 
 export async function defaultExecGit(args: string[], cwd: string): Promise<GitExecResult> {
   const { stdout, stderr } = await execFileAsync('git', args, {
@@ -135,19 +164,10 @@ export function parseGitStatusPorcelainZ(output: string): GitFileChange[] {
       }
     }
 
-    const kind = classifyStatusCodes(indexStatus, worktreeStatus);
-    const staged = indexStatus !== ' ' && indexStatus !== '?';
-    const unstaged = worktreeStatus !== ' ' && worktreeStatus !== '?';
-
     changes.push({
       path: filePath,
       originalPath,
-      kind,
-      indexStatus,
-      worktreeStatus,
-      staged,
-      unstaged,
-      scope: 'working_tree',
+      kind: classifyStatusCodes(indexStatus, worktreeStatus),
     });
   }
 
@@ -184,11 +204,6 @@ export function parseGitNameStatusZ(
         path: newPath,
         originalPath,
         kind: statusCode === 'R' ? 'renamed' : 'copied',
-        indexStatus: statusCode,
-        worktreeStatus: ' ',
-        staged: false,
-        unstaged: false,
-        scope: 'committed',
         baseRef,
         baseLabel,
       });
@@ -213,16 +228,35 @@ export function parseGitNameStatusZ(
     changes.push({
       path: filePath,
       kind,
-      indexStatus: statusCode,
-      worktreeStatus: ' ',
-      staged: false,
-      unstaged: false,
-      scope: 'committed',
       baseRef,
       baseLabel,
     });
   }
 
+  return changes;
+}
+
+export function parseGitUntrackedZ(
+  output: string,
+  baseRef?: string,
+  baseLabel?: string,
+): GitFileChange[] {
+  if (!output) {
+    return [];
+  }
+
+  const changes: GitFileChange[] = [];
+  for (const filePath of output.split('\0')) {
+    if (!filePath) {
+      continue;
+    }
+    changes.push({
+      path: filePath,
+      kind: 'untracked',
+      baseRef,
+      baseLabel,
+    });
+  }
   return changes;
 }
 
@@ -239,13 +273,7 @@ export function formatGitChangeStatusLabel(change: GitFileChange): string {
 
   const parts: string[] = [baseNames[change.kind]];
 
-  if (change.scope === 'working_tree') {
-    if (change.staged && change.unstaged) {
-      parts.push('staged & unstaged');
-    } else if (change.staged) {
-      parts.push('staged');
-    }
-  } else if (change.baseLabel) {
+  if (change.baseLabel && change.kind !== 'untracked') {
     parts.push(`vs ${change.baseLabel}`);
   }
 
@@ -340,91 +368,198 @@ export function buildDiffDescriptor(
   change: GitFileChange,
   repoRoot: string,
   agentName: string,
-): AgentChangeOpenSpec {
+): DiffEntryDescriptor {
   const absPath = path.join(repoRoot, change.path);
   const fileName = path.basename(change.path);
-
-  if (change.scope === 'working_tree' && change.kind === 'untracked') {
-    return { action: 'open', absPath };
-  }
-
-  if (change.scope === 'working_tree') {
-    const headPath = change.originalPath ?? change.path;
-    const left: DiffSideSpec =
-      change.kind === 'added'
-        ? { type: 'git', repoRoot, ref: 'HEAD', filePath: change.path, empty: true }
-        : { type: 'git', repoRoot, ref: 'HEAD', filePath: headPath, empty: false };
-
-    const right: DiffSideSpec =
-      change.kind === 'deleted'
-        ? { type: 'git', repoRoot, ref: 'HEAD', filePath: change.path, empty: true }
-        : { type: 'file', absPath };
-
-    const suffix =
-      change.kind === 'added'
-        ? 'Added'
-        : change.kind === 'deleted'
-          ? 'Deleted'
-          : 'HEAD ↔ Working Tree';
-
-    return {
-      action: 'diff',
-      left,
-      right,
-      title: `${fileName} (${suffix} — ${agentName})`,
-    };
-  }
-
   const baseRef = change.baseRef ?? 'HEAD';
-  const baseLabel = change.baseLabel ?? baseRef;
+  const baseLabel = change.baseLabel ?? 'base';
   const oldPath = change.originalPath ?? change.path;
 
-  const left: DiffSideSpec =
-    change.kind === 'added'
-      ? { type: 'git', repoRoot, ref: baseRef, filePath: change.path, empty: true }
-      : { type: 'git', repoRoot, ref: baseRef, filePath: oldPath, empty: false };
+  const isNewFile = change.kind === 'added' || change.kind === 'untracked' || !change.baseRef;
+  const left: DiffSideSpec = isNewFile
+    ? { type: 'git', repoRoot, ref: baseRef, filePath: change.path, empty: true }
+    : { type: 'git', repoRoot, ref: baseRef, filePath: oldPath, empty: false };
 
   const right: DiffSideSpec =
     change.kind === 'deleted'
-      ? { type: 'git', repoRoot, ref: 'HEAD', filePath: change.path, empty: true }
-      : { type: 'git', repoRoot, ref: 'HEAD', filePath: change.path, empty: false };
+      ? { type: 'git', repoRoot, ref: baseRef, filePath: change.path, empty: true }
+      : { type: 'file', absPath };
+
+  const suffix =
+    change.kind === 'added' || change.kind === 'untracked'
+      ? 'Added'
+      : change.kind === 'deleted'
+        ? 'Deleted'
+        : `${baseLabel} ↔ Working Tree`;
 
   return {
-    action: 'diff',
+    labelAbsPath: absPath,
     left,
     right,
-    title: `${fileName} (${baseLabel} ↔ HEAD — ${agentName})`,
+    title: `${fileName} (${suffix} — ${agentName})`,
   };
+}
+
+export function buildMultiDiffTitle(
+  agentName: string,
+  summary: Extract<GitChangesSummary, { ok: true }>,
+): string {
+  if (summary.baseBranch && summary.branch && summary.branch !== summary.baseBranch) {
+    return `Git Changes — ${agentName} (${summary.baseBranch} ↔ ${summary.branch})`;
+  }
+  if (summary.baseBranch) {
+    return `Git Changes — ${agentName} (${summary.baseBranch} ↔ Working Tree)`;
+  }
+  if (summary.branch) {
+    return `Git Changes — ${agentName} (${summary.branch})`;
+  }
+  return `Git Changes — ${agentName}`;
+}
+
+export async function presentAgentGitChanges(
+  options: PresentAgentGitChangesOptions,
+): Promise<PresentAgentGitChangesResult> {
+  const { agentName, summary, openMultiDiff, openSingleDiff, pickChange, showInfo, showWarning } =
+    options;
+
+  if (!summary.ok) {
+    showWarning(summary.error);
+    return { status: 'error' };
+  }
+
+  if (summary.changes.length === 0) {
+    const branchSuffix = summary.branch ? ` (${summary.branch})` : '';
+    showInfo(`No git changes found for "${agentName}"${branchSuffix}.`);
+    return { status: 'empty' };
+  }
+
+  const entries = summary.changes.map((change) =>
+    buildDiffDescriptor(change, summary.repoRoot, agentName),
+  );
+  const title = buildMultiDiffTitle(agentName, summary);
+
+  try {
+    await openMultiDiff(title, entries);
+    return { status: 'opened_multi_diff', count: entries.length };
+  } catch {
+    if (entries.length === 1) {
+      await openSingleDiff(entries[0]);
+      return { status: 'opened_single_diff', count: 1 };
+    }
+
+    const picked = await pickChange(
+      summary.changes,
+      title,
+      `${summary.changes.length} changed files — select a file to open diff`,
+    );
+    if (!picked) {
+      return { status: 'cancelled' };
+    }
+
+    const entry = buildDiffDescriptor(picked, summary.repoRoot, agentName);
+    await openSingleDiff(entry);
+    return { status: 'opened_single_diff', count: 1 };
+  }
+}
+
+interface BaseCandidate {
+  ref: string;
+  label: string;
+}
+
+function addCandidate(candidates: BaseCandidate[], seen: Set<string>, ref: string, label = ref): void {
+  const trimmedRef = ref.trim();
+  if (!trimmedRef || seen.has(trimmedRef)) {
+    return;
+  }
+  seen.add(trimmedRef);
+  candidates.push({ ref: trimmedRef, label: label.trim() || trimmedRef });
+}
+
+async function resolveBaseCandidates(
+  repoRoot: string,
+  workspaceDir: string | undefined,
+  execGit: GitExecFn,
+): Promise<BaseCandidate[]> {
+  const candidates: BaseCandidate[] = [];
+  const seen = new Set<string>();
+
+  if (workspaceDir) {
+    try {
+      const wsBranchResult = await execGit(['rev-parse', '--abbrev-ref', 'HEAD'], workspaceDir);
+      const wsBranch = wsBranchResult.stdout.trim();
+      if (wsBranch && wsBranch !== 'HEAD') {
+        addCandidate(candidates, seen, wsBranch, wsBranch);
+        addCandidate(candidates, seen, `origin/${wsBranch}`, `origin/${wsBranch}`);
+      } else if (wsBranch === 'HEAD') {
+        const wsHeadResult = await execGit(['rev-parse', 'HEAD'], workspaceDir);
+        const wsHead = wsHeadResult.stdout.trim();
+        if (wsHead) {
+          addCandidate(candidates, seen, wsHead, wsHead.slice(0, 7));
+        }
+      }
+    } catch {
+    }
+  }
+
+  try {
+    const originHeadResult = await execGit(
+      ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'],
+      repoRoot,
+    );
+    const originHead = originHeadResult.stdout.trim();
+    if (originHead) {
+      addCandidate(candidates, seen, originHead, originHead);
+    }
+  } catch {
+  }
+
+  for (const fallback of FALLBACK_BASE_BRANCHES) {
+    addCandidate(candidates, seen, fallback, fallback);
+  }
+
+  addCandidate(candidates, seen, 'HEAD', 'HEAD');
+  return candidates;
 }
 
 async function resolveBaseMergeCommit(
   repoRoot: string,
-  branch: string | null,
+  workspaceDir: string | undefined,
   execGit: GitExecFn,
 ): Promise<{ mergeBase: string; label: string } | null> {
-  if (!branch || branch === 'main' || branch === 'master') {
+  let headSha: string;
+  try {
+    const headResult = await execGit(['rev-parse', '--verify', 'HEAD'], repoRoot);
+    headSha = headResult.stdout.trim();
+    if (!headSha) {
+      return null;
+    }
+  } catch {
     return null;
   }
 
-  for (const candidate of BASE_BRANCH_CANDIDATES) {
+  const candidates = await resolveBaseCandidates(repoRoot, workspaceDir, execGit);
+  for (const candidate of candidates) {
     try {
-      const mergeBaseResult = await execGit(['merge-base', candidate, 'HEAD'], repoRoot);
+      const mergeBaseResult = await execGit(['merge-base', candidate.ref, 'HEAD'], repoRoot);
       const mergeBase = mergeBaseResult.stdout.trim();
       if (mergeBase) {
-        return { mergeBase, label: candidate };
+        return { mergeBase, label: candidate.label };
       }
     } catch {
       continue;
     }
   }
 
-  return null;
+  return { mergeBase: headSha, label: 'HEAD' };
 }
 
 export async function inspectGitChanges(
   dirPath: string,
-  execGit: GitExecFn = defaultExecGit,
+  options: InspectGitChangesOptions = {},
 ): Promise<GitChangesSummary> {
+  const execGit = options.execGit ?? defaultExecGit;
+
   let repoRoot: string;
   try {
     const topLevel = await execGit(['rev-parse', '--show-toplevel'], dirPath);
@@ -460,40 +595,69 @@ export async function inspectGitChanges(
     branch = null;
   }
 
-  let workingTreeChanges: GitFileChange[] = [];
+  const baseInfo = await resolveBaseMergeCommit(repoRoot, options.workspaceDir, execGit);
+  if (!baseInfo) {
+    try {
+      const statusResult = await execGit(['status', '--porcelain=v1', '-z', '-uall'], repoRoot);
+      return {
+        ok: true,
+        repoRoot,
+        branch,
+        baseBranch: null,
+        baseCommit: null,
+        changes: parseGitStatusPorcelainZ(statusResult.stdout),
+      };
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      return {
+        ok: false,
+        error: `Failed to read git status: ${detail}`,
+      };
+    }
+  }
+
+  let trackedChanges: GitFileChange[] = [];
   try {
-    const statusResult = await execGit(['status', '--porcelain=v1', '-z', '-uall'], repoRoot);
-    workingTreeChanges = parseGitStatusPorcelainZ(statusResult.stdout);
+    const diffResult = await execGit(
+      ['diff', '--name-status', '-M', '-z', baseInfo.mergeBase],
+      repoRoot,
+    );
+    trackedChanges = parseGitNameStatusZ(diffResult.stdout, baseInfo.mergeBase, baseInfo.label);
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     return {
       ok: false,
-      error: `Failed to read git status: ${detail}`,
+      error: `Failed to compute git diff against ${baseInfo.label}: ${detail}`,
     };
   }
 
-  let baseBranch: string | null = null;
-  let committedChanges: GitFileChange[] = [];
-  const baseInfo = await resolveBaseMergeCommit(repoRoot, branch, execGit);
-  if (baseInfo) {
-    baseBranch = baseInfo.label;
-    try {
-      const diffResult = await execGit(
-        ['diff', '--name-status', '-z', `${baseInfo.mergeBase}..HEAD`],
-        repoRoot,
-      );
-      committedChanges = parseGitNameStatusZ(diffResult.stdout, baseInfo.mergeBase, baseInfo.label);
-    } catch {
-      committedChanges = [];
-    }
+  let untrackedChanges: GitFileChange[] = [];
+  try {
+    const untrackedResult = await execGit(
+      ['ls-files', '--others', '--exclude-standard', '-z'],
+      repoRoot,
+    );
+    untrackedChanges = parseGitUntrackedZ(
+      untrackedResult.stdout,
+      baseInfo.mergeBase,
+      baseInfo.label,
+    );
+  } catch {
+    untrackedChanges = [];
   }
+
+  const seenPaths = new Set(trackedChanges.map((change) => change.path));
+  const changes: GitFileChange[] = [
+    ...trackedChanges,
+    ...untrackedChanges.filter((change) => !seenPaths.has(change.path)),
+  ];
 
   return {
     ok: true,
     repoRoot,
     branch,
-    baseBranch,
-    workingTreeChanges,
-    committedChanges,
+    baseBranch: baseInfo.label,
+    baseCommit: baseInfo.mergeBase,
+    changes,
   };
 }

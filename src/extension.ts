@@ -2,9 +2,13 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { confirmAndDeleteAgent } from './agentFiles';
-import { AgentClickHandler, openAgentDirectory, resolveValidAgentDirectory } from './agentFolder';
 import {
-  buildDiffDescriptor,
+  AgentClickHandler,
+  expandAndResolvePath,
+  openAgentDirectory,
+  resolveValidAgentDirectory,
+} from './agentFolder';
+import {
   buildGitContentUriQuery,
   DiffSideSpec,
   formatGitChangeStatusLabel,
@@ -13,6 +17,7 @@ import {
   inspectGitChanges,
   KEERA_GIT_SCHEME,
   parseGitContentUriQuery,
+  presentAgentGitChanges,
   readGitFileAtRef,
   VIEW_AGENT_GIT_CHANGES_COMMAND,
 } from './agentGitChanges';
@@ -817,6 +822,15 @@ function toGitChangeQuickPickItem(change: GitFileChange): GitChangeQuickPickItem
   };
 }
 
+function notifyGitContentIfVirtual(
+  uri: vscode.Uri,
+  gitContentChanged: vscode.EventEmitter<vscode.Uri>,
+): void {
+  if (uri.scheme === KEERA_GIT_SCHEME) {
+    gitContentChanged.fire(uri);
+  }
+}
+
 async function showAgentGitChanges(
   node: AgentNode,
   state: KeeraState,
@@ -833,66 +847,50 @@ async function showAgentGitChanges(
     return;
   }
 
-  const summary = await inspectGitChanges(resolved.path);
-  if (!summary.ok) {
-    vscode.window.showWarningMessage(summary.error);
-    return;
-  }
+  const workspaceDir = node.project.path?.trim()
+    ? expandAndResolvePath(node.project.path)
+    : undefined;
+  const summary = await inspectGitChanges(resolved.path, { workspaceDir });
 
-  const totalChanges = summary.workingTreeChanges.length + summary.committedChanges.length;
-  if (totalChanges === 0) {
-    const branchSuffix = summary.branch ? ` (${summary.branch})` : '';
-    vscode.window.showInformationMessage(
-      `No git changes found for "${node.agent.name}"${branchSuffix}.`,
-    );
-    return;
-  }
-
-  const items: GitChangeQuickPickItem[] = [];
-  if (summary.workingTreeChanges.length > 0) {
-    items.push({
-      label: `Working Tree (${summary.workingTreeChanges.length})`,
-      kind: vscode.QuickPickItemKind.Separator,
-    });
-    items.push(...summary.workingTreeChanges.map(toGitChangeQuickPickItem));
-  }
-
-  if (summary.committedChanges.length > 0) {
-    const baseLabel = summary.baseBranch ?? 'base';
-    items.push({
-      label: `Committed vs ${baseLabel} (${summary.committedChanges.length})`,
-      kind: vscode.QuickPickItemKind.Separator,
-    });
-    items.push(...summary.committedChanges.map(toGitChangeQuickPickItem));
-  }
-
-  const branchSuffix = summary.branch ? ` (${summary.branch})` : '';
-  const picked = await vscode.window.showQuickPick(items, {
-    title: `Git Changes — ${node.agent.name}${branchSuffix}`,
-    placeHolder: `${totalChanges} changed file${totalChanges === 1 ? '' : 's'} — select a file to open diff`,
-    matchOnDescription: true,
+  await presentAgentGitChanges({
+    agentName: node.agent.name,
+    summary,
+    openMultiDiff: async (title, entries) => {
+      const resourceList: Array<[vscode.Uri, vscode.Uri, vscode.Uri]> = entries.map((entry) => {
+        const labelUri = vscode.Uri.file(entry.labelAbsPath);
+        const originalUri = diffSideToUri(entry.left);
+        const modifiedUri = diffSideToUri(entry.right);
+        notifyGitContentIfVirtual(originalUri, gitContentChanged);
+        notifyGitContentIfVirtual(modifiedUri, gitContentChanged);
+        return [labelUri, originalUri, modifiedUri];
+      });
+      await vscode.commands.executeCommand('vscode.changes', title, resourceList);
+    },
+    openSingleDiff: async (entry) => {
+      const leftUri = diffSideToUri(entry.left);
+      const rightUri = diffSideToUri(entry.right);
+      notifyGitContentIfVirtual(leftUri, gitContentChanged);
+      notifyGitContentIfVirtual(rightUri, gitContentChanged);
+      await vscode.commands.executeCommand('vscode.diff', leftUri, rightUri, entry.title);
+    },
+    pickChange: async (changes, title, placeHolder) => {
+      const picked = await vscode.window.showQuickPick(
+        changes.map(toGitChangeQuickPickItem),
+        {
+          title,
+          placeHolder,
+          matchOnDescription: true,
+        },
+      );
+      return picked?.change;
+    },
+    showInfo: (message) => {
+      vscode.window.showInformationMessage(message);
+    },
+    showWarning: (message) => {
+      vscode.window.showWarningMessage(message);
+    },
   });
-
-  if (!picked?.change) {
-    return;
-  }
-
-  const openSpec = buildDiffDescriptor(picked.change, summary.repoRoot, node.agent.name);
-  if (openSpec.action === 'open') {
-    await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(openSpec.absPath));
-    return;
-  }
-
-  const leftUri = diffSideToUri(openSpec.left);
-  const rightUri = diffSideToUri(openSpec.right);
-  if (leftUri.scheme === KEERA_GIT_SCHEME) {
-    gitContentChanged.fire(leftUri);
-  }
-  if (rightUri.scheme === KEERA_GIT_SCHEME) {
-    gitContentChanged.fire(rightUri);
-  }
-
-  await vscode.commands.executeCommand('vscode.diff', leftUri, rightUri, openSpec.title);
 }
 
 function showError(prefix: string, error: unknown): void {
