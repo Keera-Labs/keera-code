@@ -15,6 +15,19 @@ import {
   resolveValidAgentDirectory,
 } from '../src/agentFolder';
 import {
+  buildDiffDescriptor,
+  buildGitContentUriQuery,
+  defaultExecGit,
+  formatGitChangeStatusLabel,
+  iconForGitChangeKind,
+  inspectGitChanges,
+  parseGitContentUriQuery,
+  parseGitNameStatusZ,
+  parseGitStatusPorcelainZ,
+  readGitFileAtRef,
+  VIEW_AGENT_GIT_CHANGES_COMMAND,
+} from '../src/agentGitChanges';
+import {
   buildEngineeringManagerItem,
   ENGINEERING_MANAGER_CONTEXT_VALUE,
   ENGINEERING_MANAGER_VIEW_ID,
@@ -1008,6 +1021,315 @@ describe('engineeringManager', () => {
           entry.command === OPEN_ENGINEERING_MANAGER_COMMAND && entry.group.startsWith('inline'),
       ),
       'Engineering Manager item must expose inline openEngineeringManager action',
+    );
+  });
+});
+
+describe('agentGitChanges', () => {
+  it('parses git status --porcelain=v1 -z output including renames, spaces, and untracked files', () => {
+    const raw = [
+      ' M src/extension.ts',
+      'MM src/views/agentsView.ts',
+      'A  src/new file.ts',
+      'D  src/deleted.ts',
+      'R  src/renamed.ts\0src/original.ts',
+      '?? untracked/notes.md',
+      'UU conflict.ts',
+      '!! ignored.log',
+      '',
+    ].join('\0');
+
+    const changes = parseGitStatusPorcelainZ(raw);
+    assert.equal(changes.length, 7);
+
+    assert.deepEqual(
+      changes.map((c) => ({
+        path: c.path,
+        originalPath: c.originalPath,
+        kind: c.kind,
+        staged: c.staged,
+        unstaged: c.unstaged,
+      })),
+      [
+        { path: 'src/extension.ts', originalPath: undefined, kind: 'modified', staged: false, unstaged: true },
+        { path: 'src/views/agentsView.ts', originalPath: undefined, kind: 'modified', staged: true, unstaged: true },
+        { path: 'src/new file.ts', originalPath: undefined, kind: 'added', staged: true, unstaged: false },
+        { path: 'src/deleted.ts', originalPath: undefined, kind: 'deleted', staged: true, unstaged: false },
+        { path: 'src/renamed.ts', originalPath: 'src/original.ts', kind: 'renamed', staged: true, unstaged: false },
+        { path: 'untracked/notes.md', originalPath: undefined, kind: 'untracked', staged: false, unstaged: false },
+        { path: 'conflict.ts', originalPath: undefined, kind: 'unmerged', staged: true, unstaged: true },
+      ],
+    );
+
+    assert.equal(formatGitChangeStatusLabel(changes[0]), 'Modified');
+    assert.equal(formatGitChangeStatusLabel(changes[1]), 'Modified · staged & unstaged');
+    assert.equal(formatGitChangeStatusLabel(changes[2]), 'Added · staged');
+    assert.equal(formatGitChangeStatusLabel(changes[4]), 'Renamed · staged · from src/original.ts');
+    assert.equal(formatGitChangeStatusLabel(changes[5]), 'Untracked');
+    assert.equal(iconForGitChangeKind('added'), 'diff-added');
+    assert.equal(iconForGitChangeKind('deleted'), 'diff-removed');
+    assert.equal(iconForGitChangeKind('renamed'), 'diff-renamed');
+    assert.equal(iconForGitChangeKind('untracked'), 'file-add');
+    assert.equal(iconForGitChangeKind('modified'), 'diff-modified');
+  });
+
+  it('parses git diff --name-status -z output for committed branch changes', () => {
+    const raw = [
+      'A',
+      'src/agentGitChanges.ts',
+      'M',
+      'src/extension.ts',
+      'D',
+      'src/obsolete.ts',
+      'R100',
+      'src/old.ts',
+      'src/new.ts',
+      '',
+    ].join('\0');
+
+    const changes = parseGitNameStatusZ(raw, 'abc1234', 'origin/main');
+    assert.deepEqual(
+      changes.map((c) => ({
+        path: c.path,
+        originalPath: c.originalPath,
+        kind: c.kind,
+        scope: c.scope,
+        baseRef: c.baseRef,
+        baseLabel: c.baseLabel,
+      })),
+      [
+        { path: 'src/agentGitChanges.ts', originalPath: undefined, kind: 'added', scope: 'committed', baseRef: 'abc1234', baseLabel: 'origin/main' },
+        { path: 'src/extension.ts', originalPath: undefined, kind: 'modified', scope: 'committed', baseRef: 'abc1234', baseLabel: 'origin/main' },
+        { path: 'src/obsolete.ts', originalPath: undefined, kind: 'deleted', scope: 'committed', baseRef: 'abc1234', baseLabel: 'origin/main' },
+        { path: 'src/new.ts', originalPath: 'src/old.ts', kind: 'renamed', scope: 'committed', baseRef: 'abc1234', baseLabel: 'origin/main' },
+      ],
+    );
+    assert.equal(formatGitChangeStatusLabel(changes[0]), 'Added · vs origin/main');
+    assert.equal(formatGitChangeStatusLabel(changes[3]), 'Renamed · vs origin/main · from src/old.ts');
+  });
+
+  it('encodes and parses keera-git virtual document URI queries', () => {
+    const query = buildGitContentUriQuery({
+      repoRoot: '/workspace/my repo',
+      ref: 'HEAD',
+      filePath: 'src/my file.ts',
+    });
+    assert.deepEqual(parseGitContentUriQuery(query), {
+      repoRoot: '/workspace/my repo',
+      ref: 'HEAD',
+      filePath: 'src/my file.ts',
+      empty: false,
+    });
+
+    const emptyQuery = buildGitContentUriQuery({
+      repoRoot: '/workspace/repo',
+      ref: 'HEAD',
+      filePath: 'src/new.ts',
+      empty: true,
+    });
+    assert.deepEqual(parseGitContentUriQuery(emptyQuery), {
+      repoRoot: '/workspace/repo',
+      ref: 'HEAD',
+      filePath: 'src/new.ts',
+      empty: true,
+    });
+
+    assert.equal(parseGitContentUriQuery(''), null);
+  });
+
+  it('builds open and diff descriptors for working tree and committed changes', () => {
+    const repoRoot = '/workspace/repo';
+
+    const untracked = buildDiffDescriptor(
+      {
+        path: 'notes.md',
+        kind: 'untracked',
+        indexStatus: '?',
+        worktreeStatus: '?',
+        staged: false,
+        unstaged: false,
+        scope: 'working_tree',
+      },
+      repoRoot,
+      'Engineer',
+    );
+    assert.deepEqual(untracked, {
+      action: 'open',
+      absPath: path.join(repoRoot, 'notes.md'),
+    });
+
+    const modified = buildDiffDescriptor(
+      {
+        path: 'src/app.ts',
+        kind: 'modified',
+        indexStatus: ' ',
+        worktreeStatus: 'M',
+        staged: false,
+        unstaged: true,
+        scope: 'working_tree',
+      },
+      repoRoot,
+      'Engineer',
+    );
+    assert.deepEqual(modified, {
+      action: 'diff',
+      left: { type: 'git', repoRoot, ref: 'HEAD', filePath: 'src/app.ts', empty: false },
+      right: { type: 'file', absPath: path.join(repoRoot, 'src/app.ts') },
+      title: 'app.ts (HEAD ↔ Working Tree — Engineer)',
+    });
+
+    const deleted = buildDiffDescriptor(
+      {
+        path: 'src/old.ts',
+        kind: 'deleted',
+        indexStatus: ' ',
+        worktreeStatus: 'D',
+        staged: false,
+        unstaged: true,
+        scope: 'working_tree',
+      },
+      repoRoot,
+      'Engineer',
+    );
+    assert.deepEqual(deleted, {
+      action: 'diff',
+      left: { type: 'git', repoRoot, ref: 'HEAD', filePath: 'src/old.ts', empty: false },
+      right: { type: 'git', repoRoot, ref: 'HEAD', filePath: 'src/old.ts', empty: true },
+      title: 'old.ts (Deleted — Engineer)',
+    });
+
+    const committedAdded = buildDiffDescriptor(
+      {
+        path: 'src/feature.ts',
+        kind: 'added',
+        indexStatus: 'A',
+        worktreeStatus: ' ',
+        staged: false,
+        unstaged: false,
+        scope: 'committed',
+        baseRef: 'deadbeef',
+        baseLabel: 'main',
+      },
+      repoRoot,
+      'Engineer',
+    );
+    assert.deepEqual(committedAdded, {
+      action: 'diff',
+      left: { type: 'git', repoRoot, ref: 'deadbeef', filePath: 'src/feature.ts', empty: true },
+      right: { type: 'git', repoRoot, ref: 'HEAD', filePath: 'src/feature.ts', empty: false },
+      title: 'feature.ts (main ↔ HEAD — Engineer)',
+    });
+  });
+
+  it('rejects unsafe git refs when reading git file content', async () => {
+    let called = false;
+    const mockExec = async () => {
+      called = true;
+      return { stdout: 'secret', stderr: '' };
+    };
+
+    assert.equal(await readGitFileAtRef('/repo', '--help', 'README.md', mockExec), '');
+    assert.equal(await readGitFileAtRef('/repo', 'HEAD --all', 'README.md', mockExec), '');
+    assert.equal(called, false);
+  });
+
+  it('inspects real git repositories for clean, working tree, committed branch, and non-git states', async () => {
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'keera-git-changes-'));
+    const nonGitDir = path.join(tmpRoot, 'not-a-repo');
+    const repoDir = path.join(tmpRoot, 'repo');
+
+    try {
+      await fs.promises.mkdir(nonGitDir, { recursive: true });
+      const nonGitResult = await inspectGitChanges(nonGitDir);
+      assert.equal(nonGitResult.ok, false);
+      if (!nonGitResult.ok) {
+        assert.match(nonGitResult.error, /not a git repository/i);
+      }
+
+      await fs.promises.mkdir(repoDir, { recursive: true });
+      await defaultExecGit(['init', '-b', 'main'], repoDir);
+      await defaultExecGit(['config', 'user.email', 'test@example.com'], repoDir);
+      await defaultExecGit(['config', 'user.name', 'Test User'], repoDir);
+
+      await fs.promises.writeFile(path.join(repoDir, 'base.txt'), 'line 1\n');
+      await defaultExecGit(['add', 'base.txt'], repoDir);
+      await defaultExecGit(['commit', '-m', 'initial commit'], repoDir);
+
+      const cleanResult = await inspectGitChanges(repoDir);
+      assert.equal(cleanResult.ok, true);
+      if (cleanResult.ok) {
+        assert.equal(cleanResult.branch, 'main');
+        assert.deepEqual(cleanResult.workingTreeChanges, []);
+        assert.deepEqual(cleanResult.committedChanges, []);
+      }
+
+      await defaultExecGit(['checkout', '-b', 'feat/work'], repoDir);
+      await fs.promises.writeFile(path.join(repoDir, 'committed.txt'), 'branch commit\n');
+      await defaultExecGit(['add', 'committed.txt'], repoDir);
+      await defaultExecGit(['commit', '-m', 'add committed file'], repoDir);
+
+      await fs.promises.writeFile(path.join(repoDir, 'base.txt'), 'line 1\nline 2\n');
+      await fs.promises.writeFile(path.join(repoDir, 'untracked.txt'), 'hello\n');
+
+      const dirtyResult = await inspectGitChanges(repoDir);
+      assert.equal(dirtyResult.ok, true);
+      if (dirtyResult.ok) {
+        assert.equal(dirtyResult.branch, 'feat/work');
+        assert.equal(dirtyResult.baseBranch, 'main');
+        assert.deepEqual(
+          dirtyResult.workingTreeChanges.map((c) => ({ path: c.path, kind: c.kind })),
+          [
+            { path: 'base.txt', kind: 'modified' },
+            { path: 'untracked.txt', kind: 'untracked' },
+          ],
+        );
+        assert.deepEqual(
+          dirtyResult.committedChanges.map((c) => ({ path: c.path, kind: c.kind })),
+          [{ path: 'committed.txt', kind: 'added' }],
+        );
+
+        const headContent = await readGitFileAtRef(dirtyResult.repoRoot, 'HEAD', 'base.txt');
+        assert.equal(headContent, 'line 1\n');
+      }
+    } finally {
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('registers inline Git Changes action on keeraAgent in package.json', () => {
+    const manifestPath = path.resolve(process.cwd(), 'package.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+      contributes: {
+        commands: Array<{ command: string; title: string; icon?: string }>;
+        menus: {
+          'view/item/context': Array<{ command: string; when: string; group: string }>;
+        };
+      };
+    };
+
+    const command = manifest.contributes.commands.find(
+      (c) => c.command === VIEW_AGENT_GIT_CHANGES_COMMAND,
+    );
+    assert.ok(command, 'keera.viewAgentGitChanges command must be registered');
+    assert.equal(command.title, 'Git Changes');
+    assert.equal(command.icon, '$(git-compare)');
+
+    const agentMenus = manifest.contributes.menus['view/item/context'].filter(
+      (entry) => entry.when === 'view == keera.agentsView && viewItem == keeraAgent',
+    );
+    assert.ok(
+      agentMenus.some(
+        (entry) =>
+          entry.command === VIEW_AGENT_GIT_CHANGES_COMMAND && entry.group.startsWith('inline'),
+      ),
+      'keeraAgent must expose inline Git Changes action',
+    );
+    assert.ok(
+      agentMenus.some(
+        (entry) =>
+          entry.command === VIEW_AGENT_GIT_CHANGES_COMMAND && entry.group.startsWith('1_manage'),
+      ),
+      'keeraAgent context menu must expose Git Changes action',
     );
   });
 });
