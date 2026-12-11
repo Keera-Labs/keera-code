@@ -2670,3 +2670,81 @@ describe('projectCommands', () => {
     );
   });
 });
+
+describe('sidebarKeybinding', () => {
+  it('registers a non-conflicting keybinding for workbench.view.extension.keera in package.json', () => {
+    const manifestPath = path.resolve(process.cwd(), 'package.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+      contributes: {
+        viewsContainers: {
+          activitybar: Array<{ id: string; title: string }>;
+        };
+        keybindings?: Array<{ command: string; key: string; mac?: string; when?: string }>;
+      };
+    };
+
+    const keeraContainer = manifest.contributes.viewsContainers.activitybar.find(
+      (container) => container.id === 'keera',
+    );
+    assert.ok(keeraContainer, 'package.json must declare the keera activitybar view container');
+
+    const keybindings = manifest.contributes.keybindings ?? [];
+    const sidebarBinding = keybindings.find(
+      (entry) => entry.command === `workbench.view.extension.${keeraContainer.id}`,
+    );
+    assert.ok(sidebarBinding, 'package.json must bind workbench.view.extension.keera');
+    assert.equal(sidebarBinding.key, 'ctrl+shift+alt+k');
+    assert.equal(sidebarBinding.mac, 'ctrl+shift+k');
+    assert.equal(sidebarBinding.when, undefined);
+
+    const normalizeChord = (binding: string) =>
+      binding
+        .toLowerCase()
+        .split('+')
+        .map((part) => part.trim())
+        .sort()
+        .join('+');
+
+    const defaultKeys = keybindings.map((entry) => normalizeChord(entry.key));
+    const macKeys = keybindings.map((entry) => normalizeChord(entry.mac ?? entry.key));
+    assert.equal(
+      new Set(defaultKeys).size,
+      defaultKeys.length,
+      'contributed Windows/Linux keybindings must not conflict with each other',
+    );
+    assert.equal(
+      new Set(macKeys).size,
+      macKeys.length,
+      'contributed macOS keybindings must not conflict with each other',
+    );
+
+    const reservedDefaultKeys = new Set([
+      'ctrl+shift+k',
+      'ctrl+k',
+      'ctrl+shift+e',
+      'ctrl+shift+f',
+      'ctrl+shift+g',
+      'ctrl+shift+d',
+      'ctrl+shift+x',
+    ].map(normalizeChord));
+    const reservedMacKeys = new Set([
+      'cmd+shift+k',
+      'cmd+k',
+      'cmd+shift+e',
+      'cmd+shift+f',
+      'ctrl+shift+g',
+      'cmd+shift+d',
+      'cmd+shift+x',
+      'cmd+alt+0',
+    ].map(normalizeChord));
+
+    assert.ok(
+      !reservedDefaultKeys.has(normalizeChord(sidebarBinding.key)),
+      'Windows/Linux sidebar shortcut must not conflict with built-in VS Code defaults',
+    );
+    assert.ok(
+      !reservedMacKeys.has(normalizeChord(sidebarBinding.mac)),
+      'macOS sidebar shortcut must not conflict with built-in VS Code defaults',
+    );
+  });
+});

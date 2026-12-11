@@ -441,6 +441,11 @@
     },
     "keybindings": [
       {
+        "command": "workbench.view.extension.keera",
+        "key": "ctrl+shift+alt+k",
+        "mac": "ctrl+shift+k"
+      },
+      {
         "command": "keera.referenceSelectionInAgent",
         "key": "ctrl+alt+k",
         "mac": "cmd+alt+k",
