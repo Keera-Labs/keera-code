@@ -15,6 +15,19 @@ import {
   resolveValidAgentDirectory,
 } from '../src/agentFolder';
 import {
+  buildDiffDescriptor,
+  buildGitContentUriQuery,
+  defaultExecGit,
+  formatGitChangeStatusLabel,
+  iconForGitChangeKind,
+  inspectGitChanges,
+  parseGitContentUriQuery,
+  parseGitNameStatusZ,
+  parseGitStatusPorcelainZ,
+  readGitFileAtRef,
+  VIEW_AGENT_GIT_CHANGES_COMMAND,
+} from '../src/agentGitChanges';
+import {
   isAlreadyActiveSingleFolderWorkspace,
   OPEN_FOLDER_SAME_WINDOW_OPTIONS,
   SWITCH_AGENT_WORKSPACE_COMMAND,
@@ -28,14 +41,26 @@ import {
 } from '../src/engineeringManager';
 import { KeeraApiError, KeeraClient } from '../src/keeraClient';
 import {
+  AGENT_TERMINAL_ACTIVE_CONTEXT,
+  AgentTerminalTarget,
+  buildAgentTargetPickItems,
+  buildCommandQuickPickItems,
+  executeProjectCommandFlow,
+  formatTerminalCommand,
+  RUN_PROJECT_COMMAND_ID,
+} from '../src/projectCommands';
+import {
   filterSidebarProjects,
   isProjectHidden,
   mergeProjectVisibility,
 } from '../src/projectFilter';
 import {
+  KeeraAgent,
+  KeeraCommand,
   KeeraProject,
   KeeraWorktree,
   normalizeAgent,
+  normalizeCommand,
   normalizeQuestion,
   normalizeTask,
 } from '../src/types';
@@ -138,6 +163,60 @@ describe('JSON:API normalizers', () => {
     assert.equal(task.id, 101);
     assert.equal(task.status, 'in_progress');
     assert.deepEqual(task.assignees, ['Backend Engineer']);
+  });
+
+  it('normalizes project command resources with optional run metadata', () => {
+    const command = normalizeCommand({
+      type: 'commands',
+      id: '14',
+      attributes: {
+        project_id: 3,
+        label: 'Run Unit Tests',
+        command: 'npm test',
+        description: 'Execute test suite',
+        category: 'Test',
+        shortcut: 'Cmd+T',
+        kind: 'run',
+        run: {
+          id: 'run-1',
+          command_id: 14,
+          label: 'Run Unit Tests',
+          command: 'npm test',
+          worktree: '/tmp/wt-1',
+          status: 'running',
+          exit_code: null,
+          started_at: '2026-12-10T20:00:00Z',
+          ended_at: null,
+          duration_ms: null,
+          timeout_seconds: 120,
+        },
+      },
+    });
+
+    assert.equal(command.id, 14);
+    assert.equal(command.project_id, 3);
+    assert.equal(command.label, 'Run Unit Tests');
+    assert.equal(command.command, 'npm test');
+    assert.equal(command.category, 'Test');
+    assert.equal(command.shortcut, 'Cmd+T');
+    assert.equal(command.kind, 'run');
+    assert.equal(command.run?.status, 'running');
+    assert.equal(command.run?.worktree, '/tmp/wt-1');
+
+    const setupCommand = normalizeCommand({
+      type: 'commands',
+      id: '15',
+      attributes: {
+        project_id: 3,
+        label: 'Install Dependencies',
+        command: 'npm install',
+        kind: 'setup',
+        run: null,
+      },
+    });
+    assert.equal(setupCommand.category, 'General');
+    assert.equal(setupCommand.kind, 'setup');
+    assert.equal(setupCommand.run, null);
   });
 });
 
@@ -417,6 +496,46 @@ describe('KeeraClient', () => {
         return;
       }
 
+      if (req.method === 'GET' && url.pathname === '/api/projects/1/commands') {
+        const worktree = url.searchParams.get('worktree');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            data: [
+              {
+                type: 'commands',
+                id: '10',
+                attributes: {
+                  project_id: 1,
+                  label: 'Run Tests',
+                  command: 'npm test',
+                  description: 'Run test suite',
+                  category: 'Test',
+                  shortcut: 'Cmd+T',
+                  kind: 'run',
+                  run: worktree
+                    ? {
+                        id: 'run-wt',
+                        command_id: 10,
+                        label: 'Run Tests',
+                        command: 'npm test',
+                        worktree,
+                        status: 'running',
+                        exit_code: null,
+                        started_at: '2026-12-10T21:00:00Z',
+                        ended_at: null,
+                        duration_ms: null,
+                        timeout_seconds: null,
+                      }
+                    : null,
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+
       res.writeHead(404, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Not found' }));
     });
@@ -492,6 +611,26 @@ describe('KeeraClient', () => {
   it('throws KeeraApiError with server error message on 404', async () => {
     await assert.rejects(
       () => client.listAgents(999),
+      (err: unknown) =>
+        err instanceof KeeraApiError && err.status === 404 && err.message === 'Not found',
+    );
+  });
+
+  it('lists and normalizes project commands with optional worktree parameter', async () => {
+    const commands = await client.listCommands(1);
+    assert.equal(commands.length, 1);
+    assert.equal(commands[0].id, 10);
+    assert.equal(commands[0].label, 'Run Tests');
+    assert.equal(commands[0].command, 'npm test');
+    assert.equal(commands[0].run, null);
+
+    const worktreeCommands = await client.listCommands(1, '/tmp/project-1/.claude/worktrees/agent-5');
+    assert.equal(worktreeCommands.length, 1);
+    assert.equal(worktreeCommands[0].run?.worktree, '/tmp/project-1/.claude/worktrees/agent-5');
+    assert.equal(worktreeCommands[0].run?.status, 'running');
+
+    await assert.rejects(
+      () => client.listCommands(999),
       (err: unknown) =>
         err instanceof KeeraApiError && err.status === 404 && err.message === 'Not found',
     );
@@ -1214,6 +1353,547 @@ describe('agentWorkspace', () => {
           entry.command === SWITCH_AGENT_WORKSPACE_COMMAND && entry.group.startsWith('1_manage'),
       ),
       'keeraAgent must expose context-menu switchAgentWorkspace action',
+    );
+  });
+});
+
+describe('agentGitChanges', () => {
+  it('parses git status --porcelain=v1 -z output including renames, spaces, and untracked files', () => {
+    const raw = [
+      ' M src/extension.ts',
+      'MM src/views/agentsView.ts',
+      'A  src/new file.ts',
+      'D  src/deleted.ts',
+      'R  src/renamed.ts\0src/original.ts',
+      '?? untracked/notes.md',
+      'UU conflict.ts',
+      '!! ignored.log',
+      '',
+    ].join('\0');
+
+    const changes = parseGitStatusPorcelainZ(raw);
+    assert.equal(changes.length, 7);
+
+    assert.deepEqual(
+      changes.map((c) => ({
+        path: c.path,
+        originalPath: c.originalPath,
+        kind: c.kind,
+        staged: c.staged,
+        unstaged: c.unstaged,
+      })),
+      [
+        { path: 'src/extension.ts', originalPath: undefined, kind: 'modified', staged: false, unstaged: true },
+        { path: 'src/views/agentsView.ts', originalPath: undefined, kind: 'modified', staged: true, unstaged: true },
+        { path: 'src/new file.ts', originalPath: undefined, kind: 'added', staged: true, unstaged: false },
+        { path: 'src/deleted.ts', originalPath: undefined, kind: 'deleted', staged: true, unstaged: false },
+        { path: 'src/renamed.ts', originalPath: 'src/original.ts', kind: 'renamed', staged: true, unstaged: false },
+        { path: 'untracked/notes.md', originalPath: undefined, kind: 'untracked', staged: false, unstaged: false },
+        { path: 'conflict.ts', originalPath: undefined, kind: 'unmerged', staged: true, unstaged: true },
+      ],
+    );
+
+    assert.equal(formatGitChangeStatusLabel(changes[0]), 'Modified');
+    assert.equal(formatGitChangeStatusLabel(changes[1]), 'Modified · staged & unstaged');
+    assert.equal(formatGitChangeStatusLabel(changes[2]), 'Added · staged');
+    assert.equal(formatGitChangeStatusLabel(changes[4]), 'Renamed · staged · from src/original.ts');
+    assert.equal(formatGitChangeStatusLabel(changes[5]), 'Untracked');
+    assert.equal(iconForGitChangeKind('added'), 'diff-added');
+    assert.equal(iconForGitChangeKind('deleted'), 'diff-removed');
+    assert.equal(iconForGitChangeKind('renamed'), 'diff-renamed');
+    assert.equal(iconForGitChangeKind('untracked'), 'file-add');
+    assert.equal(iconForGitChangeKind('modified'), 'diff-modified');
+  });
+
+  it('parses git diff --name-status -z output for committed branch changes', () => {
+    const raw = [
+      'A',
+      'src/agentGitChanges.ts',
+      'M',
+      'src/extension.ts',
+      'D',
+      'src/obsolete.ts',
+      'R100',
+      'src/old.ts',
+      'src/new.ts',
+      '',
+    ].join('\0');
+
+    const changes = parseGitNameStatusZ(raw, 'abc1234', 'origin/main');
+    assert.deepEqual(
+      changes.map((c) => ({
+        path: c.path,
+        originalPath: c.originalPath,
+        kind: c.kind,
+        scope: c.scope,
+        baseRef: c.baseRef,
+        baseLabel: c.baseLabel,
+      })),
+      [
+        { path: 'src/agentGitChanges.ts', originalPath: undefined, kind: 'added', scope: 'committed', baseRef: 'abc1234', baseLabel: 'origin/main' },
+        { path: 'src/extension.ts', originalPath: undefined, kind: 'modified', scope: 'committed', baseRef: 'abc1234', baseLabel: 'origin/main' },
+        { path: 'src/obsolete.ts', originalPath: undefined, kind: 'deleted', scope: 'committed', baseRef: 'abc1234', baseLabel: 'origin/main' },
+        { path: 'src/new.ts', originalPath: 'src/old.ts', kind: 'renamed', scope: 'committed', baseRef: 'abc1234', baseLabel: 'origin/main' },
+      ],
+    );
+    assert.equal(formatGitChangeStatusLabel(changes[0]), 'Added · vs origin/main');
+    assert.equal(formatGitChangeStatusLabel(changes[3]), 'Renamed · vs origin/main · from src/old.ts');
+  });
+
+  it('encodes and parses keera-git virtual document URI queries', () => {
+    const query = buildGitContentUriQuery({
+      repoRoot: '/workspace/my repo',
+      ref: 'HEAD',
+      filePath: 'src/my file.ts',
+    });
+    assert.deepEqual(parseGitContentUriQuery(query), {
+      repoRoot: '/workspace/my repo',
+      ref: 'HEAD',
+      filePath: 'src/my file.ts',
+      empty: false,
+    });
+
+    const emptyQuery = buildGitContentUriQuery({
+      repoRoot: '/workspace/repo',
+      ref: 'HEAD',
+      filePath: 'src/new.ts',
+      empty: true,
+    });
+    assert.deepEqual(parseGitContentUriQuery(emptyQuery), {
+      repoRoot: '/workspace/repo',
+      ref: 'HEAD',
+      filePath: 'src/new.ts',
+      empty: true,
+    });
+
+    assert.equal(parseGitContentUriQuery(''), null);
+  });
+
+  it('builds open and diff descriptors for working tree and committed changes', () => {
+    const repoRoot = '/workspace/repo';
+
+    const untracked = buildDiffDescriptor(
+      {
+        path: 'notes.md',
+        kind: 'untracked',
+        indexStatus: '?',
+        worktreeStatus: '?',
+        staged: false,
+        unstaged: false,
+        scope: 'working_tree',
+      },
+      repoRoot,
+      'Engineer',
+    );
+    assert.deepEqual(untracked, {
+      action: 'open',
+      absPath: path.join(repoRoot, 'notes.md'),
+    });
+
+    const modified = buildDiffDescriptor(
+      {
+        path: 'src/app.ts',
+        kind: 'modified',
+        indexStatus: ' ',
+        worktreeStatus: 'M',
+        staged: false,
+        unstaged: true,
+        scope: 'working_tree',
+      },
+      repoRoot,
+      'Engineer',
+    );
+    assert.deepEqual(modified, {
+      action: 'diff',
+      left: { type: 'git', repoRoot, ref: 'HEAD', filePath: 'src/app.ts', empty: false },
+      right: { type: 'file', absPath: path.join(repoRoot, 'src/app.ts') },
+      title: 'app.ts (HEAD ↔ Working Tree — Engineer)',
+    });
+
+    const deleted = buildDiffDescriptor(
+      {
+        path: 'src/old.ts',
+        kind: 'deleted',
+        indexStatus: ' ',
+        worktreeStatus: 'D',
+        staged: false,
+        unstaged: true,
+        scope: 'working_tree',
+      },
+      repoRoot,
+      'Engineer',
+    );
+    assert.deepEqual(deleted, {
+      action: 'diff',
+      left: { type: 'git', repoRoot, ref: 'HEAD', filePath: 'src/old.ts', empty: false },
+      right: { type: 'git', repoRoot, ref: 'HEAD', filePath: 'src/old.ts', empty: true },
+      title: 'old.ts (Deleted — Engineer)',
+    });
+
+    const committedAdded = buildDiffDescriptor(
+      {
+        path: 'src/feature.ts',
+        kind: 'added',
+        indexStatus: 'A',
+        worktreeStatus: ' ',
+        staged: false,
+        unstaged: false,
+        scope: 'committed',
+        baseRef: 'deadbeef',
+        baseLabel: 'main',
+      },
+      repoRoot,
+      'Engineer',
+    );
+    assert.deepEqual(committedAdded, {
+      action: 'diff',
+      left: { type: 'git', repoRoot, ref: 'deadbeef', filePath: 'src/feature.ts', empty: true },
+      right: { type: 'git', repoRoot, ref: 'HEAD', filePath: 'src/feature.ts', empty: false },
+      title: 'feature.ts (main ↔ HEAD — Engineer)',
+    });
+  });
+
+  it('rejects unsafe git refs when reading git file content', async () => {
+    let called = false;
+    const mockExec = async () => {
+      called = true;
+      return { stdout: 'secret', stderr: '' };
+    };
+
+    assert.equal(await readGitFileAtRef('/repo', '--help', 'README.md', mockExec), '');
+    assert.equal(await readGitFileAtRef('/repo', 'HEAD --all', 'README.md', mockExec), '');
+    assert.equal(called, false);
+  });
+
+  it('inspects real git repositories for clean, working tree, committed branch, and non-git states', async () => {
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'keera-git-changes-'));
+    const nonGitDir = path.join(tmpRoot, 'not-a-repo');
+    const repoDir = path.join(tmpRoot, 'repo');
+
+    try {
+      await fs.promises.mkdir(nonGitDir, { recursive: true });
+      const nonGitResult = await inspectGitChanges(nonGitDir);
+      assert.equal(nonGitResult.ok, false);
+      if (!nonGitResult.ok) {
+        assert.match(nonGitResult.error, /not a git repository/i);
+      }
+
+      await fs.promises.mkdir(repoDir, { recursive: true });
+      await defaultExecGit(['init', '-b', 'main'], repoDir);
+      await defaultExecGit(['config', 'user.email', 'test@example.com'], repoDir);
+      await defaultExecGit(['config', 'user.name', 'Test User'], repoDir);
+
+      await fs.promises.writeFile(path.join(repoDir, 'base.txt'), 'line 1\n');
+      await defaultExecGit(['add', 'base.txt'], repoDir);
+      await defaultExecGit(['commit', '-m', 'initial commit'], repoDir);
+
+      const cleanResult = await inspectGitChanges(repoDir);
+      assert.equal(cleanResult.ok, true);
+      if (cleanResult.ok) {
+        assert.equal(cleanResult.branch, 'main');
+        assert.deepEqual(cleanResult.workingTreeChanges, []);
+        assert.deepEqual(cleanResult.committedChanges, []);
+      }
+
+      await defaultExecGit(['checkout', '-b', 'feat/work'], repoDir);
+      await fs.promises.writeFile(path.join(repoDir, 'committed.txt'), 'branch commit\n');
+      await defaultExecGit(['add', 'committed.txt'], repoDir);
+      await defaultExecGit(['commit', '-m', 'add committed file'], repoDir);
+
+      await fs.promises.writeFile(path.join(repoDir, 'base.txt'), 'line 1\nline 2\n');
+      await fs.promises.writeFile(path.join(repoDir, 'untracked.txt'), 'hello\n');
+
+      const dirtyResult = await inspectGitChanges(repoDir);
+      assert.equal(dirtyResult.ok, true);
+      if (dirtyResult.ok) {
+        assert.equal(dirtyResult.branch, 'feat/work');
+        assert.equal(dirtyResult.baseBranch, 'main');
+        assert.deepEqual(
+          dirtyResult.workingTreeChanges.map((c) => ({ path: c.path, kind: c.kind })),
+          [
+            { path: 'base.txt', kind: 'modified' },
+            { path: 'untracked.txt', kind: 'untracked' },
+          ],
+        );
+        assert.deepEqual(
+          dirtyResult.committedChanges.map((c) => ({ path: c.path, kind: c.kind })),
+          [{ path: 'committed.txt', kind: 'added' }],
+        );
+
+        const headContent = await readGitFileAtRef(dirtyResult.repoRoot, 'HEAD', 'base.txt');
+        assert.equal(headContent, 'line 1\n');
+      }
+    } finally {
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('registers inline Git Changes action on keeraAgent in package.json', () => {
+    const manifestPath = path.resolve(process.cwd(), 'package.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+      contributes: {
+        commands: Array<{ command: string; title: string; icon?: string }>;
+        menus: {
+          'view/item/context': Array<{ command: string; when: string; group: string }>;
+        };
+      };
+    };
+
+    const command = manifest.contributes.commands.find(
+      (c) => c.command === VIEW_AGENT_GIT_CHANGES_COMMAND,
+    );
+    assert.ok(command, 'keera.viewAgentGitChanges command must be registered');
+    assert.equal(command.title, 'Git Changes');
+    assert.equal(command.icon, '$(git-compare)');
+
+    const agentMenus = manifest.contributes.menus['view/item/context'].filter(
+      (entry) => entry.when === 'view == keera.agentsView && viewItem == keeraAgent',
+    );
+    assert.ok(
+      agentMenus.some(
+        (entry) =>
+          entry.command === VIEW_AGENT_GIT_CHANGES_COMMAND && entry.group.startsWith('inline'),
+      ),
+      'keeraAgent must expose inline Git Changes action',
+    );
+    assert.ok(
+      agentMenus.some(
+        (entry) =>
+          entry.command === VIEW_AGENT_GIT_CHANGES_COMMAND && entry.group.startsWith('1_manage'),
+      ),
+      'keeraAgent context menu must expose Git Changes action',
+    );
+  });
+});
+
+describe('projectCommands', () => {
+  const sampleProject: KeeraProject = {
+    id: 7,
+    name: 'Code Plugin',
+    slug: 'code-plugin',
+    path: '/workspace/code-plugin',
+    language: 'typescript',
+    workspace_id: 1,
+    claude_status: 'idle',
+  };
+
+  const makeAgent = (id: number, name: string, status: KeeraAgent['status'] = 'running'): KeeraAgent => ({
+    id,
+    project_id: sampleProject.id,
+    name,
+    slug: name.toLowerCase().replace(/\s+/g, '-'),
+    description: null,
+    provider: 'claude',
+    model: 'claude-opus-5',
+    system_prompt: null,
+    agent_type: 'software_engineer',
+    status,
+    attention_kind: null,
+    attention_prompt: null,
+    flags: {},
+    dangerously_skip_permissions: false,
+    plan_mode: false,
+    task_id: null,
+    orchestrator_id: null,
+    created_at: null,
+  });
+
+  const sampleCommands: KeeraCommand[] = [
+    {
+      id: 1,
+      project_id: 7,
+      label: 'Run Tests',
+      command: 'npm test',
+      description: 'Execute unit tests',
+      category: 'Test',
+      shortcut: 'Cmd+T',
+      kind: 'run',
+      run: null,
+    },
+    {
+      id: 2,
+      project_id: 7,
+      label: 'Install Deps',
+      command: 'npm install',
+      description: '',
+      category: 'Setup',
+      shortcut: '',
+      kind: 'setup',
+      run: null,
+    },
+  ];
+
+  it('formats commands for PTY execution and rejects blank commands', () => {
+    assert.equal(formatTerminalCommand('  npm test  '), 'npm test\r');
+    assert.equal(formatTerminalCommand('echo a\r\necho b\n'), 'echo a\recho b\r');
+    assert.throws(() => formatTerminalCommand('   \n  '), /Command text is empty/);
+  });
+
+  it('builds command quick-pick items with icons, metadata, and command preview', () => {
+    const items = buildCommandQuickPickItems(sampleCommands);
+    assert.equal(items.length, 2);
+    assert.equal(items[0].label, '$(play) Run Tests');
+    assert.equal(items[0].description, 'Test · Cmd+T');
+    assert.equal(items[0].detail, '$ npm test — Execute unit tests');
+    assert.equal(items[1].label, '$(tools) Install Deps');
+    assert.equal(items[1].description, 'Setup · setup');
+    assert.equal(items[1].detail, '$ npm install');
+  });
+
+  it('prioritizes agents with open terminals when picking a target', () => {
+    const agentA = makeAgent(1, 'Alpha', 'idle');
+    const agentB = makeAgent(2, 'Beta', 'running');
+    const items = buildAgentTargetPickItems(
+      [
+        { project: sampleProject, agent: agentA },
+        { project: sampleProject, agent: agentB },
+      ],
+      new Set([2]),
+    );
+    assert.deepEqual(
+      items.map((item) => item.label),
+      ['Beta', 'Alpha'],
+    );
+    assert.match(items[0].description, /terminal open/);
+    assert.doesNotMatch(items[1].description, /terminal open/);
+  });
+
+  it('runs a selected project command directly in the active agent terminal', async () => {
+    const agent = makeAgent(11, 'Commands Engineer');
+    const target: AgentTerminalTarget = { project: sampleProject, agent };
+    const executed: Array<{ agentId: number; payload: string }> = [];
+    let targetPickerCalled = false;
+
+    const result = await executeProjectCommandFlow({
+      activeTerminalTarget: target,
+      getAvailableTargets: () => [target],
+      pickTarget: () => {
+        targetPickerCalled = true;
+        return undefined;
+      },
+      listCommands: async () => sampleCommands,
+      pickCommand: (items) => items[0],
+      runInAgentTerminal: (resolvedTarget, payload) => {
+        executed.push({ agentId: resolvedTarget.agent.id, payload });
+      },
+      showInfo: () => {},
+      showWarning: () => {},
+      showError: () => {},
+    });
+
+    assert.equal(targetPickerCalled, false);
+    assert.equal(result.status, 'executed');
+    assert.deepEqual(executed, [{ agentId: 11, payload: 'npm test\r' }]);
+  });
+
+  it('handles empty commands, missing agent targets, cancellations, and API errors cleanly', async () => {
+    const agent = makeAgent(12, 'Engineer');
+    const target: AgentTerminalTarget = { project: sampleProject, agent };
+    const infos: string[] = [];
+    const warnings: string[] = [];
+    const errors: string[] = [];
+
+    const noTargetResult = await executeProjectCommandFlow({
+      getAvailableTargets: () => [],
+      pickTarget: () => undefined,
+      listCommands: async () => sampleCommands,
+      pickCommand: (items) => items[0],
+      runInAgentTerminal: () => {},
+      showInfo: (m) => infos.push(m),
+      showWarning: (m) => warnings.push(m),
+      showError: (prefix, err) => errors.push(`${prefix}: ${String(err)}`),
+    });
+    assert.equal(noTargetResult.status, 'no_target');
+    assert.equal(warnings.length, 1);
+
+    const emptyResult = await executeProjectCommandFlow({
+      explicitTarget: target,
+      getAvailableTargets: () => [target],
+      pickTarget: () => undefined,
+      listCommands: async () => [],
+      pickCommand: (items) => items[0],
+      runInAgentTerminal: () => {},
+      showInfo: (m) => infos.push(m),
+      showWarning: (m) => warnings.push(m),
+      showError: (prefix, err) => errors.push(`${prefix}: ${String(err)}`),
+    });
+    assert.equal(emptyResult.status, 'empty');
+    assert.match(infos[0], /No commands configured for project "Code Plugin"/);
+
+    const errorResult = await executeProjectCommandFlow({
+      explicitTarget: target,
+      getAvailableTargets: () => [target],
+      pickTarget: () => undefined,
+      listCommands: async () => {
+        throw new KeeraApiError('Server offline', 0);
+      },
+      pickCommand: (items) => items[0],
+      runInAgentTerminal: () => {},
+      showInfo: (m) => infos.push(m),
+      showWarning: (m) => warnings.push(m),
+      showError: (prefix, err) => errors.push(`${prefix}: ${err instanceof Error ? err.message : String(err)}`),
+    });
+    assert.equal(errorResult.status, 'error');
+    assert.match(errors[0], /Failed to load project commands: Server offline/);
+
+    const cancelledResult = await executeProjectCommandFlow({
+      explicitTarget: target,
+      getAvailableTargets: () => [target],
+      pickTarget: () => undefined,
+      listCommands: async () => sampleCommands,
+      pickCommand: () => undefined,
+      runInAgentTerminal: () => {},
+      showInfo: (m) => infos.push(m),
+      showWarning: (m) => warnings.push(m),
+      showError: (prefix, err) => errors.push(`${prefix}: ${String(err)}`),
+    });
+    assert.equal(cancelledResult.status, 'cancelled');
+  });
+
+  it('registers Run Project Command in terminal title bar, terminal context, and agent menu in package.json', () => {
+    const manifestPath = path.resolve(process.cwd(), 'package.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+      contributes: {
+        commands: Array<{ command: string; icon?: string }>;
+        menus: {
+          'terminal/title/context'?: Array<{ command: string; when: string; group: string }>;
+          'terminal/context'?: Array<{ command: string; when: string; group: string }>;
+          'view/item/context': Array<{ command: string; when: string; group: string }>;
+        };
+      };
+    };
+
+    assert.ok(
+      manifest.contributes.commands.some((entry) => entry.command === RUN_PROJECT_COMMAND_ID),
+      'package.json must declare keera.runProjectCommand',
+    );
+
+    const terminalTitleEntries = manifest.contributes.menus['terminal/title/context'] ?? [];
+    assert.ok(
+      terminalTitleEntries.some(
+        (entry) =>
+          entry.command === RUN_PROJECT_COMMAND_ID &&
+          entry.when === AGENT_TERMINAL_ACTIVE_CONTEXT,
+      ),
+      'terminal/title/context must expose keera.runProjectCommand when an agent terminal is active',
+    );
+
+    const terminalContextEntries = manifest.contributes.menus['terminal/context'] ?? [];
+    assert.ok(
+      terminalContextEntries.some(
+        (entry) =>
+          entry.command === RUN_PROJECT_COMMAND_ID &&
+          entry.when === AGENT_TERMINAL_ACTIVE_CONTEXT,
+      ),
+      'terminal/context must expose keera.runProjectCommand when an agent terminal is active',
+    );
+
+    const agentContextEntries = manifest.contributes.menus['view/item/context'].filter(
+      (entry) => entry.when === 'view == keera.agentsView && viewItem == keeraAgent',
+    );
+    assert.ok(
+      agentContextEntries.some((entry) => entry.command === RUN_PROJECT_COMMAND_ID),
+      'keeraAgent context menu must expose keera.runProjectCommand',
     );
   });
 });

@@ -9,6 +9,7 @@ export type AgentType =
   | 'qa';
 
 export type TaskComplexity = 'easy' | 'medium' | 'hard';
+export type CommandKind = 'run' | 'setup';
 
 export type TaskStatus =
   | 'pending'
@@ -124,6 +125,32 @@ export interface KeeraWorktree {
   prunable: boolean;
   agent_id: number | null;
   agent_name: string | null;
+}
+
+export interface KeeraCommandRun {
+  id: string;
+  command_id: number | null;
+  label: string;
+  command: string;
+  worktree: string | null;
+  status: string;
+  exit_code: number | null;
+  started_at: string | null;
+  ended_at: string | null;
+  duration_ms: number | null;
+  timeout_seconds: number | null;
+}
+
+export interface KeeraCommand {
+  id: number;
+  project_id: number;
+  label: string;
+  command: string;
+  description: string;
+  category: string;
+  shortcut: string;
+  kind: CommandKind;
+  run: KeeraCommandRun | null;
 }
 
 export interface JsonApiResource {
@@ -249,5 +276,40 @@ export function normalizeTask(resource: JsonApiResource): KeeraTask {
     branch: typeof attr.branch === 'string' ? attr.branch : null,
     created_at: typeof attr.created_at === 'string' ? attr.created_at : null,
     updated_at: typeof attr.updated_at === 'string' ? attr.updated_at : null,
+  };
+}
+
+function normalizeCommandRun(raw: unknown): KeeraCommandRun | null {
+  if (!raw || typeof raw !== 'object') {
+    return null;
+  }
+  const record = raw as Record<string, unknown>;
+  return {
+    id: String(record.id ?? ''),
+    command_id: record.command_id == null ? null : Number(record.command_id),
+    label: String(record.label ?? ''),
+    command: String(record.command ?? ''),
+    worktree: typeof record.worktree === 'string' ? record.worktree : null,
+    status: String(record.status ?? ''),
+    exit_code: record.exit_code == null ? null : Number(record.exit_code),
+    started_at: typeof record.started_at === 'string' ? record.started_at : null,
+    ended_at: typeof record.ended_at === 'string' ? record.ended_at : null,
+    duration_ms: record.duration_ms == null ? null : Number(record.duration_ms),
+    timeout_seconds: record.timeout_seconds == null ? null : Number(record.timeout_seconds),
+  };
+}
+
+export function normalizeCommand(resource: JsonApiResource): KeeraCommand {
+  const attr = resource.attributes ?? {};
+  return {
+    id: Number(resource.id),
+    project_id: Number(attr.project_id),
+    label: String(attr.label ?? ''),
+    command: String(attr.command ?? ''),
+    description: typeof attr.description === 'string' ? attr.description : '',
+    category: typeof attr.category === 'string' && attr.category ? attr.category : 'General',
+    shortcut: typeof attr.shortcut === 'string' ? attr.shortcut : '',
+    kind: attr.kind === 'setup' ? 'setup' : 'run',
+    run: normalizeCommandRun(attr.run),
   };
 }
