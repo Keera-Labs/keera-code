@@ -17,13 +17,18 @@ import {
 import {
   buildDiffDescriptor,
   buildGitContentUriQuery,
+  buildMultiDiffTitle,
   defaultExecGit,
+  DiffEntryDescriptor,
   formatGitChangeStatusLabel,
+  GitFileChange,
   iconForGitChangeKind,
   inspectGitChanges,
   parseGitContentUriQuery,
   parseGitNameStatusZ,
   parseGitStatusPorcelainZ,
+  parseGitUntrackedZ,
+  presentAgentGitChanges,
   readGitFileAtRef,
   VIEW_AGENT_GIT_CHANGES_COMMAND,
 } from '../src/agentGitChanges';
@@ -1386,24 +1391,21 @@ describe('agentGitChanges', () => {
         path: c.path,
         originalPath: c.originalPath,
         kind: c.kind,
-        staged: c.staged,
-        unstaged: c.unstaged,
       })),
       [
-        { path: 'src/extension.ts', originalPath: undefined, kind: 'modified', staged: false, unstaged: true },
-        { path: 'src/views/agentsView.ts', originalPath: undefined, kind: 'modified', staged: true, unstaged: true },
-        { path: 'src/new file.ts', originalPath: undefined, kind: 'added', staged: true, unstaged: false },
-        { path: 'src/deleted.ts', originalPath: undefined, kind: 'deleted', staged: true, unstaged: false },
-        { path: 'src/renamed.ts', originalPath: 'src/original.ts', kind: 'renamed', staged: true, unstaged: false },
-        { path: 'untracked/notes.md', originalPath: undefined, kind: 'untracked', staged: false, unstaged: false },
-        { path: 'conflict.ts', originalPath: undefined, kind: 'unmerged', staged: true, unstaged: true },
+        { path: 'src/extension.ts', originalPath: undefined, kind: 'modified' },
+        { path: 'src/views/agentsView.ts', originalPath: undefined, kind: 'modified' },
+        { path: 'src/new file.ts', originalPath: undefined, kind: 'added' },
+        { path: 'src/deleted.ts', originalPath: undefined, kind: 'deleted' },
+        { path: 'src/renamed.ts', originalPath: 'src/original.ts', kind: 'renamed' },
+        { path: 'untracked/notes.md', originalPath: undefined, kind: 'untracked' },
+        { path: 'conflict.ts', originalPath: undefined, kind: 'unmerged' },
       ],
     );
 
     assert.equal(formatGitChangeStatusLabel(changes[0]), 'Modified');
-    assert.equal(formatGitChangeStatusLabel(changes[1]), 'Modified · staged & unstaged');
-    assert.equal(formatGitChangeStatusLabel(changes[2]), 'Added · staged');
-    assert.equal(formatGitChangeStatusLabel(changes[4]), 'Renamed · staged · from src/original.ts');
+    assert.equal(formatGitChangeStatusLabel(changes[2]), 'Added');
+    assert.equal(formatGitChangeStatusLabel(changes[4]), 'Renamed · from src/original.ts');
     assert.equal(formatGitChangeStatusLabel(changes[5]), 'Untracked');
     assert.equal(iconForGitChangeKind('added'), 'diff-added');
     assert.equal(iconForGitChangeKind('deleted'), 'diff-removed');
@@ -1412,7 +1414,7 @@ describe('agentGitChanges', () => {
     assert.equal(iconForGitChangeKind('modified'), 'diff-modified');
   });
 
-  it('parses git diff --name-status -z output for committed branch changes', () => {
+  it('parses git diff --name-status -z and untracked -z outputs', () => {
     const raw = [
       'A',
       'src/agentGitChanges.ts',
@@ -1426,25 +1428,31 @@ describe('agentGitChanges', () => {
       '',
     ].join('\0');
 
-    const changes = parseGitNameStatusZ(raw, 'abc1234', 'origin/main');
+    const changes = parseGitNameStatusZ(raw, 'abc1234', 'dev');
     assert.deepEqual(
       changes.map((c) => ({
         path: c.path,
         originalPath: c.originalPath,
         kind: c.kind,
-        scope: c.scope,
         baseRef: c.baseRef,
         baseLabel: c.baseLabel,
       })),
       [
-        { path: 'src/agentGitChanges.ts', originalPath: undefined, kind: 'added', scope: 'committed', baseRef: 'abc1234', baseLabel: 'origin/main' },
-        { path: 'src/extension.ts', originalPath: undefined, kind: 'modified', scope: 'committed', baseRef: 'abc1234', baseLabel: 'origin/main' },
-        { path: 'src/obsolete.ts', originalPath: undefined, kind: 'deleted', scope: 'committed', baseRef: 'abc1234', baseLabel: 'origin/main' },
-        { path: 'src/new.ts', originalPath: 'src/old.ts', kind: 'renamed', scope: 'committed', baseRef: 'abc1234', baseLabel: 'origin/main' },
+        { path: 'src/agentGitChanges.ts', originalPath: undefined, kind: 'added', baseRef: 'abc1234', baseLabel: 'dev' },
+        { path: 'src/extension.ts', originalPath: undefined, kind: 'modified', baseRef: 'abc1234', baseLabel: 'dev' },
+        { path: 'src/obsolete.ts', originalPath: undefined, kind: 'deleted', baseRef: 'abc1234', baseLabel: 'dev' },
+        { path: 'src/new.ts', originalPath: 'src/old.ts', kind: 'renamed', baseRef: 'abc1234', baseLabel: 'dev' },
       ],
     );
-    assert.equal(formatGitChangeStatusLabel(changes[0]), 'Added · vs origin/main');
-    assert.equal(formatGitChangeStatusLabel(changes[3]), 'Renamed · vs origin/main · from src/old.ts');
+    assert.equal(formatGitChangeStatusLabel(changes[0]), 'Added · vs dev');
+    assert.equal(formatGitChangeStatusLabel(changes[3]), 'Renamed · vs dev · from src/old.ts');
+
+    const untracked = parseGitUntrackedZ('notes.md\0dir/extra file.ts\0', 'abc1234', 'dev');
+    assert.deepEqual(untracked, [
+      { path: 'notes.md', kind: 'untracked', baseRef: 'abc1234', baseLabel: 'dev' },
+      { path: 'dir/extra file.ts', kind: 'untracked', baseRef: 'abc1234', baseLabel: 'dev' },
+    ]);
+    assert.equal(formatGitChangeStatusLabel(untracked[0]), 'Untracked');
   });
 
   it('encodes and parses keera-git virtual document URI queries', () => {
@@ -1476,88 +1484,195 @@ describe('agentGitChanges', () => {
     assert.equal(parseGitContentUriQuery(''), null);
   });
 
-  it('builds open and diff descriptors for working tree and committed changes', () => {
-    const repoRoot = '/workspace/repo';
+  it('builds unified diff descriptors comparing merge-base against the agent worktree', () => {
+    const repoRoot = '/workspace/repo/.claude/worktrees/agent-1';
+    const baseRef = 'deadbeef1234';
 
     const untracked = buildDiffDescriptor(
-      {
-        path: 'notes.md',
-        kind: 'untracked',
-        indexStatus: '?',
-        worktreeStatus: '?',
-        staged: false,
-        unstaged: false,
-        scope: 'working_tree',
-      },
+      { path: 'notes.md', kind: 'untracked', baseRef, baseLabel: 'main' },
       repoRoot,
       'Engineer',
     );
     assert.deepEqual(untracked, {
-      action: 'open',
-      absPath: path.join(repoRoot, 'notes.md'),
+      labelAbsPath: path.join(repoRoot, 'notes.md'),
+      left: { type: 'git', repoRoot, ref: baseRef, filePath: 'notes.md', empty: true },
+      right: { type: 'file', absPath: path.join(repoRoot, 'notes.md') },
+      title: 'notes.md (Added — Engineer)',
+    });
+
+    const added = buildDiffDescriptor(
+      { path: 'src/feature.ts', kind: 'added', baseRef, baseLabel: 'dev' },
+      repoRoot,
+      'Engineer',
+    );
+    assert.deepEqual(added, {
+      labelAbsPath: path.join(repoRoot, 'src/feature.ts'),
+      left: { type: 'git', repoRoot, ref: baseRef, filePath: 'src/feature.ts', empty: true },
+      right: { type: 'file', absPath: path.join(repoRoot, 'src/feature.ts') },
+      title: 'feature.ts (Added — Engineer)',
     });
 
     const modified = buildDiffDescriptor(
-      {
-        path: 'src/app.ts',
-        kind: 'modified',
-        indexStatus: ' ',
-        worktreeStatus: 'M',
-        staged: false,
-        unstaged: true,
-        scope: 'working_tree',
-      },
+      { path: 'src/app.ts', kind: 'modified', baseRef, baseLabel: 'dev' },
       repoRoot,
       'Engineer',
     );
     assert.deepEqual(modified, {
-      action: 'diff',
-      left: { type: 'git', repoRoot, ref: 'HEAD', filePath: 'src/app.ts', empty: false },
+      labelAbsPath: path.join(repoRoot, 'src/app.ts'),
+      left: { type: 'git', repoRoot, ref: baseRef, filePath: 'src/app.ts', empty: false },
       right: { type: 'file', absPath: path.join(repoRoot, 'src/app.ts') },
-      title: 'app.ts (HEAD ↔ Working Tree — Engineer)',
+      title: 'app.ts (dev ↔ Working Tree — Engineer)',
     });
 
     const deleted = buildDiffDescriptor(
-      {
-        path: 'src/old.ts',
-        kind: 'deleted',
-        indexStatus: ' ',
-        worktreeStatus: 'D',
-        staged: false,
-        unstaged: true,
-        scope: 'working_tree',
-      },
+      { path: 'src/old.ts', kind: 'deleted', baseRef, baseLabel: 'dev' },
       repoRoot,
       'Engineer',
     );
     assert.deepEqual(deleted, {
-      action: 'diff',
-      left: { type: 'git', repoRoot, ref: 'HEAD', filePath: 'src/old.ts', empty: false },
-      right: { type: 'git', repoRoot, ref: 'HEAD', filePath: 'src/old.ts', empty: true },
+      labelAbsPath: path.join(repoRoot, 'src/old.ts'),
+      left: { type: 'git', repoRoot, ref: baseRef, filePath: 'src/old.ts', empty: false },
+      right: { type: 'git', repoRoot, ref: baseRef, filePath: 'src/old.ts', empty: true },
       title: 'old.ts (Deleted — Engineer)',
     });
 
-    const committedAdded = buildDiffDescriptor(
-      {
-        path: 'src/feature.ts',
-        kind: 'added',
-        indexStatus: 'A',
-        worktreeStatus: ' ',
-        staged: false,
-        unstaged: false,
-        scope: 'committed',
-        baseRef: 'deadbeef',
-        baseLabel: 'main',
-      },
+    const renamed = buildDiffDescriptor(
+      { path: 'src/newName.ts', originalPath: 'src/oldName.ts', kind: 'renamed', baseRef, baseLabel: 'dev' },
       repoRoot,
       'Engineer',
     );
-    assert.deepEqual(committedAdded, {
-      action: 'diff',
-      left: { type: 'git', repoRoot, ref: 'deadbeef', filePath: 'src/feature.ts', empty: true },
-      right: { type: 'git', repoRoot, ref: 'HEAD', filePath: 'src/feature.ts', empty: false },
-      title: 'feature.ts (main ↔ HEAD — Engineer)',
+    assert.deepEqual(renamed, {
+      labelAbsPath: path.join(repoRoot, 'src/newName.ts'),
+      left: { type: 'git', repoRoot, ref: baseRef, filePath: 'src/oldName.ts', empty: false },
+      right: { type: 'file', absPath: path.join(repoRoot, 'src/newName.ts') },
+      title: 'newName.ts (dev ↔ Working Tree — Engineer)',
     });
+
+    assert.equal(
+      buildMultiDiffTitle('Engineer', {
+        ok: true,
+        repoRoot,
+        branch: 'feat/task-1',
+        baseBranch: 'dev',
+        baseCommit: baseRef,
+        changes: [],
+      }),
+      'Git Changes — Engineer (dev ↔ feat/task-1)',
+    );
+    assert.equal(
+      buildMultiDiffTitle('Engineer', {
+        ok: true,
+        repoRoot,
+        branch: 'dev',
+        baseBranch: 'dev',
+        baseCommit: baseRef,
+        changes: [],
+      }),
+      'Git Changes — Engineer (dev ↔ Working Tree)',
+    );
+  });
+
+  it('opens multi-file diff via vscode.changes and falls back cleanly to single diff or picker', async () => {
+    const repoRoot = '/workspace/wt';
+    const twoChanges: GitFileChange[] = [
+      { path: 'a.ts', kind: 'modified', baseRef: 'abc123', baseLabel: 'main' },
+      { path: 'b.ts', kind: 'untracked', baseRef: 'abc123', baseLabel: 'main' },
+    ];
+    const summary = {
+      ok: true as const,
+      repoRoot,
+      branch: 'feat/x',
+      baseBranch: 'main',
+      baseCommit: 'abc123',
+      changes: twoChanges,
+    };
+
+    const multiCalls: Array<{ title: string; entries: DiffEntryDescriptor[] }> = [];
+    const singleCalls: DiffEntryDescriptor[] = [];
+    const infos: string[] = [];
+    const warnings: string[] = [];
+
+    const multiResult = await presentAgentGitChanges({
+      agentName: 'Engineer',
+      summary,
+      openMultiDiff: async (title, entries) => {
+        multiCalls.push({ title, entries });
+      },
+      openSingleDiff: async (entry) => {
+        singleCalls.push(entry);
+      },
+      pickChange: async () => undefined,
+      showInfo: (msg) => infos.push(msg),
+      showWarning: (msg) => warnings.push(msg),
+    });
+
+    assert.deepEqual(multiResult, { status: 'opened_multi_diff', count: 2 });
+    assert.equal(multiCalls.length, 1);
+    assert.equal(multiCalls[0].title, 'Git Changes — Engineer (main ↔ feat/x)');
+    assert.equal(multiCalls[0].entries.length, 2);
+    assert.equal(singleCalls.length, 0);
+
+    const fallbackSingleResult = await presentAgentGitChanges({
+      agentName: 'Engineer',
+      summary: { ...summary, changes: [twoChanges[0]] },
+      openMultiDiff: async () => {
+        throw new Error('command vscode.changes not found');
+      },
+      openSingleDiff: async (entry) => {
+        singleCalls.push(entry);
+      },
+      pickChange: async () => {
+        throw new Error('picker should not be called for a single file');
+      },
+      showInfo: (msg) => infos.push(msg),
+      showWarning: (msg) => warnings.push(msg),
+    });
+
+    assert.deepEqual(fallbackSingleResult, { status: 'opened_single_diff', count: 1 });
+    assert.equal(singleCalls.length, 1);
+    assert.equal(singleCalls[0].labelAbsPath, path.join(repoRoot, 'a.ts'));
+
+    const fallbackPickerResult = await presentAgentGitChanges({
+      agentName: 'Engineer',
+      summary,
+      openMultiDiff: async () => {
+        throw new Error('command vscode.changes not found');
+      },
+      openSingleDiff: async (entry) => {
+        singleCalls.push(entry);
+      },
+      pickChange: async (changes) => changes[1],
+      showInfo: (msg) => infos.push(msg),
+      showWarning: (msg) => warnings.push(msg),
+    });
+
+    assert.deepEqual(fallbackPickerResult, { status: 'opened_single_diff', count: 1 });
+    assert.equal(singleCalls.length, 2);
+    assert.equal(singleCalls[1].labelAbsPath, path.join(repoRoot, 'b.ts'));
+
+    const emptyResult = await presentAgentGitChanges({
+      agentName: 'Engineer',
+      summary: { ...summary, changes: [] },
+      openMultiDiff: async () => {},
+      openSingleDiff: async () => {},
+      pickChange: async () => undefined,
+      showInfo: (msg) => infos.push(msg),
+      showWarning: (msg) => warnings.push(msg),
+    });
+    assert.deepEqual(emptyResult, { status: 'empty' });
+    assert.match(infos[0], /No git changes found for "Engineer" \(feat\/x\)/);
+
+    const errorResult = await presentAgentGitChanges({
+      agentName: 'Engineer',
+      summary: { ok: false, error: 'Not a git repo' },
+      openMultiDiff: async () => {},
+      openSingleDiff: async () => {},
+      pickChange: async () => undefined,
+      showInfo: (msg) => infos.push(msg),
+      showWarning: (msg) => warnings.push(msg),
+    });
+    assert.deepEqual(errorResult, { status: 'error' });
+    assert.equal(warnings[0], 'Not a git repo');
   });
 
   it('rejects unsafe git refs when reading git file content', async () => {
@@ -1572,10 +1687,11 @@ describe('agentGitChanges', () => {
     assert.equal(called, false);
   });
 
-  it('inspects real git repositories for clean, working tree, committed branch, and non-git states', async () => {
+  it('computes cumulative merge-base diff across worktree committed and uncommitted changes', async () => {
     const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'keera-git-changes-'));
     const nonGitDir = path.join(tmpRoot, 'not-a-repo');
     const repoDir = path.join(tmpRoot, 'repo');
+    const worktreeDir = path.join(tmpRoot, 'agent-worktree');
 
     try {
       await fs.promises.mkdir(nonGitDir, { recursive: true });
@@ -1586,49 +1702,88 @@ describe('agentGitChanges', () => {
       }
 
       await fs.promises.mkdir(repoDir, { recursive: true });
-      await defaultExecGit(['init', '-b', 'main'], repoDir);
+      await defaultExecGit(['init', '-b', 'dev'], repoDir);
       await defaultExecGit(['config', 'user.email', 'test@example.com'], repoDir);
       await defaultExecGit(['config', 'user.name', 'Test User'], repoDir);
 
       await fs.promises.writeFile(path.join(repoDir, 'base.txt'), 'line 1\n');
-      await defaultExecGit(['add', 'base.txt'], repoDir);
-      await defaultExecGit(['commit', '-m', 'initial commit'], repoDir);
+      await fs.promises.writeFile(path.join(repoDir, 'to-delete.txt'), 'remove me\n');
+      await fs.promises.writeFile(path.join(repoDir, 'to-rename.txt'), 'rename me\n');
+      await defaultExecGit(['add', '.'], repoDir);
+      await defaultExecGit(['commit', '-m', 'initial commit on dev'], repoDir);
 
-      const cleanResult = await inspectGitChanges(repoDir);
+      const branchCreationSha = (await defaultExecGit(['rev-parse', 'HEAD'], repoDir)).stdout.trim();
+
+      const cleanResult = await inspectGitChanges(repoDir, { workspaceDir: repoDir });
       assert.equal(cleanResult.ok, true);
       if (cleanResult.ok) {
-        assert.equal(cleanResult.branch, 'main');
-        assert.deepEqual(cleanResult.workingTreeChanges, []);
-        assert.deepEqual(cleanResult.committedChanges, []);
+        assert.equal(cleanResult.branch, 'dev');
+        assert.equal(cleanResult.baseBranch, 'dev');
+        assert.equal(cleanResult.baseCommit, branchCreationSha);
+        assert.deepEqual(cleanResult.changes, []);
       }
 
-      await defaultExecGit(['checkout', '-b', 'feat/work'], repoDir);
-      await fs.promises.writeFile(path.join(repoDir, 'committed.txt'), 'branch commit\n');
-      await defaultExecGit(['add', 'committed.txt'], repoDir);
-      await defaultExecGit(['commit', '-m', 'add committed file'], repoDir);
+      await defaultExecGit(['worktree', 'add', '-b', 'feat/agent-work', worktreeDir, 'dev'], repoDir);
 
-      await fs.promises.writeFile(path.join(repoDir, 'base.txt'), 'line 1\nline 2\n');
-      await fs.promises.writeFile(path.join(repoDir, 'untracked.txt'), 'hello\n');
+      await fs.promises.writeFile(path.join(repoDir, 'workspace-only.txt'), 'later on dev\n');
+      await defaultExecGit(['add', 'workspace-only.txt'], repoDir);
+      await defaultExecGit(['commit', '-m', 'advance dev after worktree created'], repoDir);
 
-      const dirtyResult = await inspectGitChanges(repoDir);
-      assert.equal(dirtyResult.ok, true);
-      if (dirtyResult.ok) {
-        assert.equal(dirtyResult.branch, 'feat/work');
-        assert.equal(dirtyResult.baseBranch, 'main');
+      await fs.promises.writeFile(path.join(worktreeDir, 'committed.txt'), 'branch commit\n');
+      await fs.promises.writeFile(path.join(worktreeDir, 'base.txt'), 'line 1\ncommitted edit\n');
+      await defaultExecGit(['rm', 'to-delete.txt'], worktreeDir);
+      await defaultExecGit(['mv', 'to-rename.txt', 'renamed.txt'], worktreeDir);
+      await defaultExecGit(['add', 'committed.txt', 'base.txt'], worktreeDir);
+      await defaultExecGit(['commit', '-m', 'agent branch changes'], worktreeDir);
+
+      await fs.promises.writeFile(
+        path.join(worktreeDir, 'base.txt'),
+        'line 1\ncommitted edit\nuncommitted edit\n',
+      );
+      await fs.promises.writeFile(path.join(worktreeDir, 'staged-new.txt'), 'staged file\n');
+      await defaultExecGit(['add', 'staged-new.txt'], worktreeDir);
+      await fs.promises.writeFile(path.join(worktreeDir, 'untracked.txt'), 'hello\n');
+
+      const cumulativeResult = await inspectGitChanges(worktreeDir, { workspaceDir: repoDir });
+      assert.equal(cumulativeResult.ok, true);
+      if (cumulativeResult.ok) {
+        assert.equal(cumulativeResult.branch, 'feat/agent-work');
+        assert.equal(cumulativeResult.baseBranch, 'dev');
+        assert.equal(cumulativeResult.baseCommit, branchCreationSha);
+
+        const byPath = new Map(cumulativeResult.changes.map((c) => [c.path, c]));
+        assert.equal(byPath.has('workspace-only.txt'), false);
+        assert.equal(byPath.get('base.txt')?.kind, 'modified');
+        assert.equal(byPath.get('committed.txt')?.kind, 'added');
+        assert.equal(byPath.get('staged-new.txt')?.kind, 'added');
+        assert.equal(byPath.get('to-delete.txt')?.kind, 'deleted');
+        assert.equal(byPath.get('renamed.txt')?.kind, 'renamed');
+        assert.equal(byPath.get('renamed.txt')?.originalPath, 'to-rename.txt');
+        assert.equal(byPath.get('untracked.txt')?.kind, 'untracked');
+        assert.equal(cumulativeResult.changes.length, 6);
+
+        const baseContent = await readGitFileAtRef(
+          cumulativeResult.repoRoot,
+          cumulativeResult.baseCommit ?? '',
+          'base.txt',
+        );
+        assert.equal(baseContent, 'line 1\n');
+      }
+
+      await fs.promises.writeFile(path.join(repoDir, 'base.txt'), 'line 1\nsame-branch edit\n');
+      await fs.promises.writeFile(path.join(repoDir, 'local-untracked.txt'), 'temp\n');
+      const sameBranchResult = await inspectGitChanges(repoDir, { workspaceDir: repoDir });
+      assert.equal(sameBranchResult.ok, true);
+      if (sameBranchResult.ok) {
+        assert.equal(sameBranchResult.branch, 'dev');
+        assert.equal(sameBranchResult.baseBranch, 'dev');
         assert.deepEqual(
-          dirtyResult.workingTreeChanges.map((c) => ({ path: c.path, kind: c.kind })),
+          sameBranchResult.changes.map((c) => ({ path: c.path, kind: c.kind })),
           [
             { path: 'base.txt', kind: 'modified' },
-            { path: 'untracked.txt', kind: 'untracked' },
+            { path: 'local-untracked.txt', kind: 'untracked' },
           ],
         );
-        assert.deepEqual(
-          dirtyResult.committedChanges.map((c) => ({ path: c.path, kind: c.kind })),
-          [{ path: 'committed.txt', kind: 'added' }],
-        );
-
-        const headContent = await readGitFileAtRef(dirtyResult.repoRoot, 'HEAD', 'base.txt');
-        assert.equal(headContent, 'line 1\n');
       }
     } finally {
       await fs.promises.rm(tmpRoot, { recursive: true, force: true });
