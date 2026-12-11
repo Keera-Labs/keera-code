@@ -117,6 +117,12 @@
         "icon": "$(terminal)"
       },
       {
+        "command": "keera.runProjectCommand",
+        "title": "Run Project Command in Agent Terminal",
+        "category": "Keera",
+        "icon": "$(play)"
+      },
+      {
         "command": "keera.browseAgentFiles",
         "title": "Browse Agent Files",
         "category": "Keera",
@@ -306,6 +312,11 @@
           "group": "inline@6"
         },
         {
+          "command": "keera.runProjectCommand",
+          "when": "view == keera.agentsView && viewItem == keeraAgent",
+          "group": "1_manage@0"
+        },
+        {
           "command": "keera.browseAgentFiles",
           "when": "view == keera.agentsView && viewItem == keeraAgent",
           "group": "1_manage@1"
@@ -344,6 +355,20 @@
           "command": "keera.openWorktree",
           "when": "view == keera.worktreesView && viewItem == keeraWorktree",
           "group": "inline@1"
+        }
+      ],
+      "terminal/title/context": [
+        {
+          "command": "keera.runProjectCommand",
+          "when": "keera.agentTerminalActive",
+          "group": "navigation@1"
+        }
+      ],
+      "terminal/context": [
+        {
+          "command": "keera.runProjectCommand",
+          "when": "keera.agentTerminalActive",
+          "group": "1_keera@1"
         }
       ]
     }
