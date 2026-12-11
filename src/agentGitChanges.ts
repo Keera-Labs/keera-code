@@ -5,9 +5,19 @@ import { promisify } from 'util';
 const execFileAsync = promisify(execFile);
 
 export const KEERA_GIT_SCHEME = 'keera-git';
+export const KEERA_GIT_DECORATION_SCHEME = 'keera-git-change';
+export const AGENT_GIT_CHANGES_VIEW_ID = 'keera.agentGitChangesView';
 export const VIEW_AGENT_GIT_CHANGES_COMMAND = 'keera.viewAgentGitChanges';
+export const COMMIT_AGENT_GIT_CHANGES_COMMAND = 'keera.commitAgentGitChanges';
+export const OPEN_ALL_AGENT_GIT_DIFFS_COMMAND = 'keera.openAllAgentGitDiffs';
+export const REFRESH_AGENT_GIT_CHANGES_COMMAND = 'keera.refreshAgentGitChanges';
+export const OPEN_AGENT_GIT_CHANGE_COMMAND = 'keera.openAgentGitChange';
+export const OPEN_COMMIT_FILE_DIFF_COMMAND = 'keera.openCommitFileDiff';
 
 const GIT_MAX_BUFFER_BYTES = 10 * 1024 * 1024;
+const DEFAULT_BRANCH_COMMIT_LIMIT = 50;
+const DEFAULT_RECENT_COMMIT_LIMIT = 20;
+const GIT_LOG_FORMAT = '%H%x1f%h%x1f%P%x1f%s%x1f%an%x1f%ar%x1f%D%x1e';
 const FALLBACK_BASE_BRANCHES = [
   'origin/main',
   'main',
@@ -660,4 +670,372 @@ export async function inspectGitChanges(
     baseCommit: baseInfo.mergeBase,
     changes,
   };
+}
+
+export interface GitCommitEntry {
+  hash: string;
+  shortHash: string;
+  parentHash: string | null;
+  subject: string;
+  author: string;
+  relativeDate: string;
+  refs: string[];
+}
+
+export interface GitCommitHistoryResult {
+  commits: GitCommitEntry[];
+  scope: 'branch' | 'recent';
+  baseLabel: string | null;
+}
+
+export interface InspectGitCommitsOptions {
+  execGit?: GitExecFn;
+  branchLimit?: number;
+  recentLimit?: number;
+}
+
+export type CommitWorktreeResult =
+  | { ok: true; shortHash: string; subject: string }
+  | { ok: false; reason: 'empty_message' | 'nothing_to_commit' | 'git_error'; error: string };
+
+export interface GitChangeDecorationSpec {
+  badge: string;
+  colorId: string;
+  tooltip: string;
+}
+
+const VALID_GIT_CHANGE_KINDS = new Set<GitChangeKind>([
+  'added',
+  'modified',
+  'deleted',
+  'renamed',
+  'copied',
+  'untracked',
+  'unmerged',
+]);
+
+export function getGitChangeDecorationSpec(kind: GitChangeKind): GitChangeDecorationSpec {
+  switch (kind) {
+    case 'added':
+      return {
+        badge: 'A',
+        colorId: 'gitDecoration.addedResourceForeground',
+        tooltip: 'Added',
+      };
+    case 'deleted':
+      return {
+        badge: 'D',
+        colorId: 'gitDecoration.deletedResourceForeground',
+        tooltip: 'Deleted',
+      };
+    case 'renamed':
+      return {
+        badge: 'R',
+        colorId: 'gitDecoration.renamedResourceForeground',
+        tooltip: 'Renamed',
+      };
+    case 'copied':
+      return {
+        badge: 'C',
+        colorId: 'gitDecoration.addedResourceForeground',
+        tooltip: 'Copied',
+      };
+    case 'untracked':
+      return {
+        badge: 'U',
+        colorId: 'gitDecoration.untrackedResourceForeground',
+        tooltip: 'Untracked',
+      };
+    case 'unmerged':
+      return {
+        badge: '!',
+        colorId: 'gitDecoration.conflictingResourceForeground',
+        tooltip: 'Conflicted',
+      };
+    default:
+      return {
+        badge: 'M',
+        colorId: 'gitDecoration.modifiedResourceForeground',
+        tooltip: 'Modified',
+      };
+  }
+}
+
+export function buildGitDecorationUriQuery(kind: GitChangeKind, scope?: string): string {
+  const params = new URLSearchParams({ kind });
+  if (scope) {
+    params.set('scope', scope);
+  }
+  return params.toString();
+}
+
+export function parseGitDecorationUriQuery(query: string): GitChangeKind | null {
+  const kind = new URLSearchParams(query).get('kind');
+  if (!kind || !VALID_GIT_CHANGE_KINDS.has(kind as GitChangeKind)) {
+    return null;
+  }
+  return kind as GitChangeKind;
+}
+
+export function formatAgentGitViewDescription(agentName: string, branch: string | null): string {
+  return branch ? `${agentName} · ${branch}` : agentName;
+}
+
+export function formatFileParentDir(filePath: string): string {
+  const dirName = path.dirname(filePath);
+  if (!dirName || dirName === '.') {
+    return '';
+  }
+  return dirName;
+}
+
+export function formatCommitRefs(refs: string[]): string[] {
+  const seen = new Set<string>();
+  const labels: string[] = [];
+
+  for (const rawRef of refs) {
+    const trimmed = rawRef.trim();
+    if (!trimmed) {
+      continue;
+    }
+    const cleaned = trimmed.startsWith('HEAD -> ') ? trimmed.slice('HEAD -> '.length).trim() : trimmed;
+    if (!cleaned || cleaned === 'origin/HEAD') {
+      continue;
+    }
+    const localEquivalent = cleaned.startsWith('origin/') ? cleaned.slice('origin/'.length) : cleaned;
+    if (seen.has(cleaned) || (cleaned.startsWith('origin/') && seen.has(localEquivalent))) {
+      continue;
+    }
+    seen.add(cleaned);
+    labels.push(cleaned);
+  }
+
+  return labels;
+}
+
+export function formatCommitDescription(commit: GitCommitEntry): string {
+  const refLabels = formatCommitRefs(commit.refs).slice(0, 2);
+  const meta = commit.relativeDate
+    ? `${commit.shortHash} · ${commit.relativeDate}`
+    : commit.shortHash;
+  if (refLabels.length > 0) {
+    return `[${refLabels.join(', ')}] ${meta}`;
+  }
+  return meta;
+}
+
+export function parseGitLogOutput(output: string): GitCommitEntry[] {
+  if (!output) {
+    return [];
+  }
+
+  const commits: GitCommitEntry[] = [];
+  for (const rawRecord of output.split('\x1e')) {
+    const record = rawRecord.replace(/^\r?\n+/, '').replace(/\r?\n+$/, '');
+    if (!record) {
+      continue;
+    }
+
+    const fields = record.split('\x1f');
+    if (fields.length < 6) {
+      continue;
+    }
+
+    const [hash, shortHash, parentsRaw, subject, author, relativeDate, refsRaw = ''] = fields;
+    if (!hash || !shortHash) {
+      continue;
+    }
+
+    const parentTokens = parentsRaw.trim().split(/\s+/).filter(Boolean);
+    const parentHash = parentTokens.length > 0 ? parentTokens[0] : null;
+    const refs = refsRaw
+      .split(',')
+      .map((entry) => entry.trim())
+      .filter(Boolean);
+
+    commits.push({
+      hash: hash.trim(),
+      shortHash: shortHash.trim(),
+      parentHash,
+      subject: subject.trim() || '(no commit message)',
+      author: author.trim(),
+      relativeDate: relativeDate.trim(),
+      refs,
+    });
+  }
+
+  return commits;
+}
+
+export async function inspectGitCommits(
+  repoRoot: string,
+  baseCommit: string | null,
+  baseLabel: string | null,
+  options: InspectGitCommitsOptions = {},
+): Promise<GitCommitHistoryResult> {
+  const execGit = options.execGit ?? defaultExecGit;
+  const branchLimit = options.branchLimit ?? DEFAULT_BRANCH_COMMIT_LIMIT;
+  const recentLimit = options.recentLimit ?? DEFAULT_RECENT_COMMIT_LIMIT;
+
+  if (baseCommit && isSafeGitRef(baseCommit)) {
+    try {
+      const rangeResult = await execGit(
+        [
+          'log',
+          `--max-count=${branchLimit}`,
+          `--format=${GIT_LOG_FORMAT}`,
+          `${baseCommit}..HEAD`,
+        ],
+        repoRoot,
+      );
+      const branchCommits = parseGitLogOutput(rangeResult.stdout);
+      if (branchCommits.length > 0) {
+        return {
+          commits: branchCommits,
+          scope: 'branch',
+          baseLabel,
+        };
+      }
+    } catch {
+    }
+  }
+
+  try {
+    const recentResult = await execGit(
+      ['log', `--max-count=${recentLimit}`, `--format=${GIT_LOG_FORMAT}`, 'HEAD'],
+      repoRoot,
+    );
+    return {
+      commits: parseGitLogOutput(recentResult.stdout),
+      scope: 'recent',
+      baseLabel,
+    };
+  } catch {
+    return {
+      commits: [],
+      scope: 'recent',
+      baseLabel,
+    };
+  }
+}
+
+export async function inspectCommitFiles(
+  repoRoot: string,
+  commit: GitCommitEntry,
+  options: { execGit?: GitExecFn } = {},
+): Promise<GitFileChange[]> {
+  if (!isSafeGitRef(commit.hash)) {
+    return [];
+  }
+  const execGit = options.execGit ?? defaultExecGit;
+  try {
+    const result = await execGit(
+      ['diff-tree', '--no-commit-id', '--name-status', '-r', '-M', '-z', '--root', commit.hash],
+      repoRoot,
+    );
+    const parentRef = commit.parentHash ?? '';
+    const parentLabel = commit.parentHash ? commit.parentHash.slice(0, 7) : 'empty';
+    return parseGitNameStatusZ(result.stdout, parentRef, parentLabel);
+  } catch {
+    return [];
+  }
+}
+
+export function buildCommitFileDiffDescriptor(
+  change: GitFileChange,
+  commit: GitCommitEntry,
+  repoRoot: string,
+): DiffEntryDescriptor {
+  const absPath = path.join(repoRoot, change.path);
+  const fileName = path.basename(change.path);
+  const oldPath = change.originalPath ?? change.path;
+
+  const isAddedOrRoot = change.kind === 'added' || !commit.parentHash;
+  const left: DiffSideSpec = isAddedOrRoot
+    ? { type: 'git', repoRoot, ref: commit.hash, filePath: change.path, empty: true }
+    : { type: 'git', repoRoot, ref: commit.parentHash!, filePath: oldPath, empty: false };
+
+  const right: DiffSideSpec =
+    change.kind === 'deleted'
+      ? { type: 'git', repoRoot, ref: commit.hash, filePath: change.path, empty: true }
+      : { type: 'git', repoRoot, ref: commit.hash, filePath: change.path, empty: false };
+
+  const suffix =
+    change.kind === 'added'
+      ? `${commit.shortHash} · Added`
+      : change.kind === 'deleted'
+        ? `${commit.shortHash} · Deleted`
+        : commit.shortHash;
+
+  return {
+    labelAbsPath: absPath,
+    left,
+    right,
+    title: `${fileName} (${suffix})`,
+  };
+}
+
+function extractGitErrorMessage(error: unknown): string {
+  if (error && typeof error === 'object') {
+    const record = error as { stderr?: unknown; stdout?: unknown; message?: unknown };
+    if (typeof record.stderr === 'string' && record.stderr.trim()) {
+      return record.stderr.trim();
+    }
+    if (typeof record.stdout === 'string' && record.stdout.trim()) {
+      return record.stdout.trim();
+    }
+    if (typeof record.message === 'string' && record.message.trim()) {
+      return record.message.trim();
+    }
+  }
+  return String(error);
+}
+
+export async function commitWorktreeChanges(
+  repoRoot: string,
+  message: string,
+  execGit: GitExecFn = defaultExecGit,
+): Promise<CommitWorktreeResult> {
+  const trimmed = message.trim();
+  if (!trimmed) {
+    return {
+      ok: false,
+      reason: 'empty_message',
+      error: 'Commit message cannot be empty.',
+    };
+  }
+
+  try {
+    const statusResult = await execGit(['status', '--porcelain=v1', '-z', '-uall'], repoRoot);
+    if (!statusResult.stdout.trim()) {
+      return {
+        ok: false,
+        reason: 'nothing_to_commit',
+        error: 'No uncommitted changes to commit in this worktree.',
+      };
+    }
+
+    await execGit(['add', '-A'], repoRoot);
+    await execGit(['commit', '-m', trimmed], repoRoot);
+
+    let shortHash = '';
+    try {
+      const revResult = await execGit(['rev-parse', '--short', 'HEAD'], repoRoot);
+      shortHash = revResult.stdout.trim();
+    } catch {
+      shortHash = '';
+    }
+
+    return {
+      ok: true,
+      shortHash,
+      subject: trimmed.split(/\r?\n/)[0],
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      reason: 'git_error',
+      error: extractGitErrorMessage(error),
+    };
+  }
 }

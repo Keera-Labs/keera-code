@@ -4,21 +4,29 @@ import * as vscode from 'vscode';
 import { confirmAndDeleteAgent } from './agentFiles';
 import {
   AgentClickHandler,
-  expandAndResolvePath,
   openAgentDirectory,
-  resolveValidAgentDirectory,
 } from './agentFolder';
 import {
+  AGENT_GIT_CHANGES_VIEW_ID,
+  buildCommitFileDiffDescriptor,
+  buildDiffDescriptor,
   buildGitContentUriQuery,
+  COMMIT_AGENT_GIT_CHANGES_COMMAND,
+  commitWorktreeChanges,
+  DiffEntryDescriptor,
   DiffSideSpec,
   formatGitChangeStatusLabel,
+  GitChangesSummary,
   GitFileChange,
   iconForGitChangeKind,
-  inspectGitChanges,
   KEERA_GIT_SCHEME,
+  OPEN_AGENT_GIT_CHANGE_COMMAND,
+  OPEN_ALL_AGENT_GIT_DIFFS_COMMAND,
+  OPEN_COMMIT_FILE_DIFF_COMMAND,
   parseGitContentUriQuery,
   presentAgentGitChanges,
   readGitFileAtRef,
+  REFRESH_AGENT_GIT_CHANGES_COMMAND,
   VIEW_AGENT_GIT_CHANGES_COMMAND,
 } from './agentGitChanges';
 import {
@@ -44,6 +52,12 @@ import { KeeraState } from './state';
 import { KeeraTerminalManager } from './terminalBridge';
 import { AgentType, KeeraAgent, KeeraProject, TaskComplexity, TaskStatus } from './types';
 import { AgentNode, AgentsTreeProvider, ProjectNode } from './views/agentsView';
+import {
+  AgentGitChangesTreeProvider,
+  AgentGitDecorationProvider,
+  GitChangeFileNode,
+  GitCommitFileNode,
+} from './views/agentGitChangesView';
 import { EngineeringManagerTreeProvider } from './views/engineeringManagerView';
 import { InboxTreeProvider, QuestionNode } from './views/inboxView';
 import { TaskNode, TasksTreeProvider } from './views/tasksView';
@@ -97,6 +111,8 @@ export function activate(context: vscode.ExtensionContext): void {
     terminalManager.onDidChangeSessions,
   );
   const agentsProvider = new AgentsTreeProvider(state);
+  const agentGitChangesProvider = new AgentGitChangesTreeProvider(state);
+  const agentGitDecorationProvider = new AgentGitDecorationProvider();
   const inboxProvider = new InboxTreeProvider(state);
   const tasksProvider = new TasksTreeProvider(state);
   const worktreesProvider = new WorktreesTreeProvider(state);
@@ -108,6 +124,13 @@ export function activate(context: vscode.ExtensionContext): void {
     treeDataProvider: agentsProvider,
     showCollapseAll: true,
   });
+  const agentGitChangesView = vscode.window.createTreeView(AGENT_GIT_CHANGES_VIEW_ID, {
+    treeDataProvider: agentGitChangesProvider,
+    showCollapseAll: true,
+  });
+  const gitDecorationProviderSub = vscode.window.registerFileDecorationProvider(
+    agentGitDecorationProvider,
+  );
   const inboxView = vscode.window.createTreeView('keera.inboxView', {
     treeDataProvider: inboxProvider,
   });
@@ -135,6 +158,8 @@ export function activate(context: vscode.ExtensionContext): void {
     tasksView.description = activeProject ? activeProject.name : undefined;
     worktreesView.description = activeProject ? activeProject.name : undefined;
 
+    updateGitChangesChrome();
+
     const pendingCount = state.pendingQuestions.length;
     inboxView.badge =
       pendingCount > 0
@@ -161,7 +186,20 @@ export function activate(context: vscode.ExtensionContext): void {
         : undefined;
   };
 
+  const updateGitChangesChrome = () => {
+    agentGitChangesView.description = agentGitChangesProvider.getViewDescription();
+    const changeCount = agentGitChangesProvider.getChangeCount();
+    agentGitChangesView.badge =
+      changeCount > 0
+        ? {
+            value: changeCount,
+            tooltip: `${changeCount} changed file${changeCount === 1 ? '' : 's'}`,
+          }
+        : undefined;
+  };
+
   const stateSub = state.onDidChange(updateChrome);
+  const gitChangesStateSub = agentGitChangesProvider.onDidChangeState(updateGitChangesChrome);
 
   const updateAgentTerminalContext = () => {
     void vscode.commands.executeCommand(
@@ -385,10 +423,105 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
 
     vscode.commands.registerCommand(VIEW_AGENT_GIT_CHANGES_COMMAND, async (node?: AgentNode) => {
-      if (!node?.project || !node?.agent) {
+      let target: { project: KeeraProject; agent: KeeraAgent } | undefined;
+      if (node?.project && node?.agent) {
+        target = { project: node.project, agent: node.agent };
+      } else {
+        target = await pickAgent(state, 'Select an agent to inspect Git Changes');
+      }
+      if (!target) {
         return;
       }
-      await showAgentGitChanges(node, state, gitContentChanged);
+      await agentGitChangesProvider.selectAgent(target.project, target.agent);
+      await vscode.commands.executeCommand(`${AGENT_GIT_CHANGES_VIEW_ID}.focus`);
+    }),
+
+    vscode.commands.registerCommand(REFRESH_AGENT_GIT_CHANGES_COMMAND, async () => {
+      await agentGitChangesProvider.refresh();
+    }),
+
+    vscode.commands.registerCommand(OPEN_ALL_AGENT_GIT_DIFFS_COMMAND, async () => {
+      const target = agentGitChangesProvider.getSelectedTarget();
+      if (!target) {
+        vscode.window.showInformationMessage('Select an agent first to open Git Changes.');
+        return;
+      }
+      await agentGitChangesProvider.refresh();
+      const summary = agentGitChangesProvider.getCurrentSummary();
+      if (!summary) {
+        vscode.window.showWarningMessage(
+          `Unable to inspect git changes for "${target.agent.name}".`,
+        );
+        return;
+      }
+      await openAgentGitDiffSummary(target.agent.name, summary, gitContentChanged);
+    }),
+
+    vscode.commands.registerCommand(COMMIT_AGENT_GIT_CHANGES_COMMAND, async () => {
+      const target = agentGitChangesProvider.getSelectedTarget();
+      if (!target) {
+        vscode.window.showInformationMessage('Select an agent first to commit changes.');
+        return;
+      }
+      let summary = agentGitChangesProvider.getCurrentSummary();
+      if (!summary || !summary.ok) {
+        await agentGitChangesProvider.refresh();
+        summary = agentGitChangesProvider.getCurrentSummary();
+      }
+      if (!summary || !summary.ok) {
+        vscode.window.showWarningMessage(
+          summary?.error ?? `Unable to commit changes for "${target.agent.name}".`,
+        );
+        return;
+      }
+
+      const branchLabel = summary.branch ? ` (${summary.branch})` : '';
+      const message = await vscode.window.showInputBox({
+        title: `Commit Changes — ${target.agent.name}${branchLabel}`,
+        prompt: 'Enter a commit message (all working tree changes will be staged and committed)',
+        placeHolder: 'feat: describe your changes',
+        validateInput: (value) => (value.trim() ? undefined : 'Commit message is required'),
+      });
+      if (message === undefined) {
+        return;
+      }
+
+      const result = await commitWorktreeChanges(summary.repoRoot, message);
+      if (!result.ok) {
+        if (result.reason === 'nothing_to_commit') {
+          vscode.window.showInformationMessage(result.error);
+        } else if (result.reason === 'empty_message') {
+          vscode.window.showWarningMessage(result.error);
+        } else {
+          vscode.window.showErrorMessage(`Failed to commit changes: ${result.error}`);
+        }
+        return;
+      }
+
+      await agentGitChangesProvider.refresh();
+      const hashPrefix = result.shortHash ? `${result.shortHash}: ` : '';
+      vscode.window.showInformationMessage(`Committed ${hashPrefix}${result.subject}`);
+    }),
+
+    vscode.commands.registerCommand(OPEN_AGENT_GIT_CHANGE_COMMAND, async (node?: GitChangeFileNode) => {
+      if (!node) {
+        return;
+      }
+      if (node.change.kind === 'untracked') {
+        const absPath = path.join(node.repoRoot, node.change.path);
+        await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(absPath));
+        return;
+      }
+      const descriptor = buildDiffDescriptor(node.change, node.repoRoot, node.agentName);
+      await openSingleDiffDescriptor(descriptor, gitContentChanged);
+    }),
+
+    vscode.commands.registerCommand(OPEN_COMMIT_FILE_DIFF_COMMAND, async (node?: GitCommitFileNode) => {
+      if (!node) {
+        return;
+      }
+      const descriptor = buildCommitFileDiffDescriptor(node.change, node.commit, node.repoRoot);
+      await openSingleDiffDescriptor(descriptor, gitContentChanged);
     }),
 
     vscode.commands.registerCommand('keera.openAgentFolder', async (node?: AgentNode) => {
@@ -802,16 +935,20 @@ export function activate(context: vscode.ExtensionContext): void {
     terminalManager,
     engineeringManagerProvider,
     agentsProvider,
+    agentGitChangesProvider,
     inboxProvider,
     tasksProvider,
     worktreesProvider,
     engineeringManagerView,
     agentsView,
+    agentGitChangesView,
+    gitDecorationProviderSub,
     inboxView,
     tasksView,
     worktreesView,
     statusBar,
     stateSub,
+    gitChangesStateSub,
     activeTerminalSub,
     terminalSessionsSub,
     configSub,
@@ -964,29 +1101,24 @@ function notifyGitContentIfVirtual(
   }
 }
 
-async function showAgentGitChanges(
-  node: AgentNode,
-  state: KeeraState,
+async function openSingleDiffDescriptor(
+  entry: DiffEntryDescriptor,
   gitContentChanged: vscode.EventEmitter<vscode.Uri>,
 ): Promise<void> {
-  const resolved = await resolveValidAgentDirectory({
-    agent: node.agent,
-    project: node.project,
-    getWorktrees: () => state.getWorktreesForProject(node.project.id),
-  });
+  const leftUri = diffSideToUri(entry.left);
+  const rightUri = diffSideToUri(entry.right);
+  notifyGitContentIfVirtual(leftUri, gitContentChanged);
+  notifyGitContentIfVirtual(rightUri, gitContentChanged);
+  await vscode.commands.executeCommand('vscode.diff', leftUri, rightUri, entry.title);
+}
 
-  if (!resolved.ok) {
-    vscode.window.showErrorMessage(resolved.error);
-    return;
-  }
-
-  const workspaceDir = node.project.path?.trim()
-    ? expandAndResolvePath(node.project.path)
-    : undefined;
-  const summary = await inspectGitChanges(resolved.path, { workspaceDir });
-
+async function openAgentGitDiffSummary(
+  agentName: string,
+  summary: GitChangesSummary,
+  gitContentChanged: vscode.EventEmitter<vscode.Uri>,
+): Promise<void> {
   await presentAgentGitChanges({
-    agentName: node.agent.name,
+    agentName,
     summary,
     openMultiDiff: async (title, entries) => {
       const resourceList: Array<[vscode.Uri, vscode.Uri, vscode.Uri]> = entries.map((entry) => {
@@ -1000,11 +1132,7 @@ async function showAgentGitChanges(
       await vscode.commands.executeCommand('vscode.changes', title, resourceList);
     },
     openSingleDiff: async (entry) => {
-      const leftUri = diffSideToUri(entry.left);
-      const rightUri = diffSideToUri(entry.right);
-      notifyGitContentIfVirtual(leftUri, gitContentChanged);
-      notifyGitContentIfVirtual(rightUri, gitContentChanged);
-      await vscode.commands.executeCommand('vscode.diff', leftUri, rightUri, entry.title);
+      await openSingleDiffDescriptor(entry, gitContentChanged);
     },
     pickChange: async (changes, title, placeHolder) => {
       const picked = await vscode.window.showQuickPick(
