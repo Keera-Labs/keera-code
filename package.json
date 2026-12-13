@@ -221,6 +221,12 @@
         "icon": "$(window)"
       },
       {
+        "command": "keera.deleteWorktree",
+        "title": "Delete Worktree",
+        "category": "Keera",
+        "icon": "$(trash)"
+      },
+      {
         "command": "keera.openInBrowser",
         "title": "Open Keera in Browser",
         "category": "Keera",
@@ -412,8 +418,18 @@
         },
         {
           "command": "keera.openWorktree",
-          "when": "view == keera.worktreesView && viewItem == keeraWorktree",
+          "when": "view == keera.worktreesView && (viewItem == keeraWorktree || viewItem == keeraMainWorktree)",
           "group": "inline@1"
+        },
+        {
+          "command": "keera.deleteWorktree",
+          "when": "view == keera.worktreesView && viewItem == keeraWorktree",
+          "group": "inline@2"
+        },
+        {
+          "command": "keera.deleteWorktree",
+          "when": "view == keera.worktreesView && viewItem == keeraWorktree",
+          "group": "1_manage@1"
         }
       ],
       "terminal/title/context": [

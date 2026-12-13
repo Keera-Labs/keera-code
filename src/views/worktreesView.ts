@@ -1,7 +1,11 @@
-import * as path from 'path';
 import * as vscode from 'vscode';
 import { KeeraState } from '../state';
 import { KeeraWorktree } from '../types';
+import {
+  formatWorktreeDisplayName,
+  MAIN_WORKTREE_CONTEXT_VALUE,
+  WORKTREE_CONTEXT_VALUE,
+} from '../worktreeActions';
 
 export type WorktreesTreeNode = WorktreeNode | WorktreesInfoNode;
 
@@ -9,16 +13,17 @@ export class WorktreeNode extends vscode.TreeItem {
   public readonly kind = 'worktree' as const;
 
   constructor(public readonly worktree: KeeraWorktree) {
-    const label = worktree.agent_name
-      ? `${worktree.agent_name} (${path.basename(worktree.path)})`
-      : worktree.is_main
-        ? `main (${path.basename(worktree.path)})`
-        : path.basename(worktree.path);
+    const label = formatWorktreeDisplayName(worktree);
     super(label, vscode.TreeItemCollapsibleState.None);
 
     this.description = worktree.branch ?? (worktree.detached ? 'detached' : '');
-    this.tooltip = `${worktree.path}\nBranch: ${worktree.branch ?? 'detached'}`;
-    this.contextValue = 'keeraWorktree';
+    const tooltipLines = [
+      worktree.path,
+      `Branch: ${worktree.branch ?? 'detached'}`,
+      ...(worktree.locked ? ['Status: locked'] : []),
+    ];
+    this.tooltip = tooltipLines.join('\n');
+    this.contextValue = worktree.is_main ? MAIN_WORKTREE_CONTEXT_VALUE : WORKTREE_CONTEXT_VALUE;
     this.iconPath = new vscode.ThemeIcon(worktree.is_main ? 'repo' : 'git-branch');
     this.command = {
       command: 'keera.openWorktree',

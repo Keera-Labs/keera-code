@@ -70,6 +70,18 @@ import {
 } from '../src/engineeringManager';
 import { KeeraApiError, KeeraClient } from '../src/keeraClient';
 import {
+  classifyWorktreeRemoveError,
+  confirmAndDeleteWorktree,
+  DELETE_WORKTREE_COMMAND,
+  formatWorktreeDisplayName,
+  inspectWorktreeDirtyState,
+  isMainWorktreeTarget,
+  MAIN_WORKTREE_CONTEXT_VALUE,
+  removeGitWorktree,
+  resolveMainRepoRoot,
+  WORKTREE_CONTEXT_VALUE,
+} from '../src/worktreeActions';
+import {
   AGENT_TERMINAL_ACTIVE_CONTEXT,
   AgentTerminalTarget,
   buildAgentTargetPickItems,
@@ -3394,4 +3406,464 @@ describe('planSidebarRefresh', () => {
     assert.equal(plan.worktrees, false);
   });
 });
+
+describe('worktreeActions', () => {
+  const makeWorktree = (overrides: Partial<{
+    path: string;
+    branch: string | null;
+    head: string | null;
+    detached: boolean;
+    is_main: boolean;
+    is_current: boolean;
+    locked: boolean;
+    prunable: boolean;
+    agent_id: number | null;
+    agent_name: string | null;
+  }> = {}) => ({
+    path: '/tmp/repo/.claude/worktrees/agent-1',
+    branch: 'feat/test',
+    head: 'abc1234',
+    detached: false,
+    is_main: false,
+    is_current: false,
+    locked: false,
+    prunable: false,
+    agent_id: 1,
+    agent_name: 'Builder',
+    ...overrides,
+  });
+
+  it('formats display names, resolves main repo root, and identifies main worktrees', () => {
+    const mainWt = makeWorktree({
+      path: '/tmp/my-repo',
+      branch: 'main',
+      is_main: true,
+      agent_id: null,
+      agent_name: null,
+    });
+    const agentWt = makeWorktree({
+      path: '/tmp/my-repo/.claude/worktrees/agent-7',
+      agent_name: 'Backend',
+    });
+    const plainWt = makeWorktree({
+      path: '/tmp/my-repo/.worktrees/hotfix',
+      agent_id: null,
+      agent_name: null,
+    });
+
+    assert.equal(formatWorktreeDisplayName(mainWt), 'main (my-repo)');
+    assert.equal(formatWorktreeDisplayName(agentWt), 'Backend (agent-7)');
+    assert.equal(formatWorktreeDisplayName(plainWt), 'hotfix');
+
+    assert.equal(resolveMainRepoRoot([agentWt, mainWt], '/fallback'), path.resolve('/tmp/my-repo'));
+    assert.equal(resolveMainRepoRoot([agentWt], '/fallback'), path.resolve('/fallback'));
+    assert.equal(resolveMainRepoRoot([agentWt], null), null);
+
+    assert.equal(isMainWorktreeTarget(mainWt, '/tmp/my-repo'), true);
+    assert.equal(
+      isMainWorktreeTarget(makeWorktree({ path: '/tmp/my-repo', is_main: false }), '/tmp/my-repo'),
+      true,
+    );
+    assert.equal(isMainWorktreeTarget(agentWt, '/tmp/my-repo'), false);
+  });
+
+  it('blocks deleting the main worktree without prompting or running git', async () => {
+    const warnings: string[] = [];
+    const errors: string[] = [];
+    let confirmCalls = 0;
+    let gitCalls = 0;
+
+    const result = await confirmAndDeleteWorktree({
+      worktree: makeWorktree({ path: '/tmp/repo', is_main: true, agent_name: null }),
+      mainRepoRoot: '/tmp/repo',
+      confirm: async () => {
+        confirmCalls += 1;
+        return true;
+      },
+      refresh: async () => {},
+      showInfo: () => {},
+      showWarning: (msg) => warnings.push(msg),
+      showError: (msg) => errors.push(msg),
+      execGit: async () => {
+        gitCalls += 1;
+        return { stdout: '', stderr: '' };
+      },
+      isDirectory: () => true,
+    });
+
+    assert.deepEqual(result, { status: 'blocked_main' });
+    assert.equal(confirmCalls, 0);
+    assert.equal(gitCalls, 0);
+    assert.equal(errors.length, 0);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /main working tree/i);
+  });
+
+  it('deletes a clean worktree without --force on confirm and cancels cleanly on dismiss', async () => {
+    const gitCalls: Array<{ args: string[]; cwd: string }> = [];
+    const confirmPrompts: Array<{ message: string; label: string }> = [];
+    const infos: string[] = [];
+    let refreshCount = 0;
+
+    const cancelled = await confirmAndDeleteWorktree({
+      worktree: makeWorktree(),
+      mainRepoRoot: '/tmp/repo',
+      confirm: async (message, label) => {
+        confirmPrompts.push({ message, label });
+        return false;
+      },
+      refresh: async () => {
+        refreshCount += 1;
+      },
+      showInfo: (msg) => infos.push(msg),
+      showWarning: () => {},
+      showError: () => {},
+      execGit: async (args, cwd) => {
+        gitCalls.push({ args, cwd });
+        return { stdout: '', stderr: '' };
+      },
+      isDirectory: () => true,
+    });
+
+    assert.deepEqual(cancelled, { status: 'cancelled' });
+    assert.equal(refreshCount, 0);
+    assert.equal(gitCalls.length, 1);
+    assert.deepEqual(gitCalls[0].args, ['status', '--porcelain=v1', '-z', '-uall']);
+    assert.equal(confirmPrompts[0].label, 'Delete');
+
+    gitCalls.length = 0;
+    const deleted = await confirmAndDeleteWorktree({
+      worktree: makeWorktree(),
+      mainRepoRoot: '/tmp/repo',
+      confirm: async () => true,
+      refresh: async () => {
+        refreshCount += 1;
+      },
+      showInfo: (msg) => infos.push(msg),
+      showWarning: () => {},
+      showError: () => {},
+      execGit: async (args, cwd) => {
+        gitCalls.push({ args, cwd });
+        return { stdout: '', stderr: '' };
+      },
+      isDirectory: () => true,
+    });
+
+    assert.deepEqual(deleted, { status: 'deleted', forced: false });
+    assert.equal(refreshCount, 1);
+    assert.equal(gitCalls.length, 2);
+    assert.deepEqual(gitCalls[1].args, [
+      'worktree',
+      'remove',
+      '--',
+      path.resolve('/tmp/repo/.claude/worktrees/agent-1'),
+    ]);
+    assert.equal(gitCalls[1].cwd, path.resolve('/tmp/repo'));
+    assert.equal(infos.length, 1);
+  });
+
+  it('warns on uncommitted changes and forces removal only after confirmation', async () => {
+    const gitCalls: string[][] = [];
+    const prompts: Array<{ message: string; label: string }> = [];
+    let refreshCount = 0;
+
+    const cancelledDirty = await confirmAndDeleteWorktree({
+      worktree: makeWorktree(),
+      mainRepoRoot: '/tmp/repo',
+      confirm: async (message, label) => {
+        prompts.push({ message, label });
+        return false;
+      },
+      refresh: async () => {
+        refreshCount += 1;
+      },
+      showInfo: () => {},
+      showWarning: () => {},
+      showError: () => {},
+      execGit: async (args) => {
+        gitCalls.push(args);
+        if (args[0] === 'status') {
+          return { stdout: ' M src/index.ts\0?? notes.txt\0', stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+      isDirectory: () => true,
+    });
+
+    assert.deepEqual(cancelledDirty, { status: 'cancelled' });
+    assert.equal(refreshCount, 0);
+    assert.equal(gitCalls.length, 1);
+    assert.equal(prompts[0].label, 'Force Delete');
+    assert.match(prompts[0].message, /2 uncommitted changes/i);
+
+    gitCalls.length = 0;
+    const forcedDirty = await confirmAndDeleteWorktree({
+      worktree: makeWorktree(),
+      mainRepoRoot: '/tmp/repo',
+      confirm: async () => true,
+      refresh: async () => {
+        refreshCount += 1;
+      },
+      showInfo: () => {},
+      showWarning: () => {},
+      showError: () => {},
+      execGit: async (args) => {
+        gitCalls.push(args);
+        if (args[0] === 'status') {
+          return { stdout: ' M src/index.ts\0', stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+      isDirectory: () => true,
+    });
+
+    assert.deepEqual(forcedDirty, { status: 'deleted', forced: true });
+    assert.equal(refreshCount, 1);
+    assert.deepEqual(gitCalls[1], [
+      'worktree',
+      'remove',
+      '--force',
+      '--',
+      path.resolve('/tmp/repo/.claude/worktrees/agent-1'),
+    ]);
+  });
+
+  it('prompts for force deletion when a worktree becomes dirty during removal', async () => {
+    const prompts: string[] = [];
+    const gitCalls: string[][] = [];
+    let removeAttempts = 0;
+
+    const result = await confirmAndDeleteWorktree({
+      worktree: makeWorktree(),
+      mainRepoRoot: '/tmp/repo',
+      confirm: async (_msg, label) => {
+        prompts.push(label);
+        return true;
+      },
+      refresh: async () => {},
+      showInfo: () => {},
+      showWarning: () => {},
+      showError: () => {},
+      execGit: async (args) => {
+        gitCalls.push(args);
+        if (args[0] === 'status') {
+          return { stdout: '', stderr: '' };
+        }
+        removeAttempts += 1;
+        if (removeAttempts === 1) {
+          const err = Object.assign(new Error('git failed'), {
+            stderr: "fatal: '/tmp/repo/.claude/worktrees/agent-1' contains modified or untracked files, use --force to delete it",
+          });
+          throw err;
+        }
+        return { stdout: '', stderr: '' };
+      },
+      isDirectory: () => true,
+    });
+
+    assert.deepEqual(result, { status: 'deleted', forced: true });
+    assert.deepEqual(prompts, ['Delete', 'Force Delete']);
+    assert.equal(gitCalls.length, 3);
+    assert.equal(gitCalls[2].includes('--force'), true);
+  });
+
+  it('surfaces locked, missing, and git errors clearly without crashing', async () => {
+    const lockedErrors: string[] = [];
+    const lockedResult = await confirmAndDeleteWorktree({
+      worktree: makeWorktree({ locked: true }),
+      mainRepoRoot: '/tmp/repo',
+      confirm: async () => true,
+      refresh: async () => {},
+      showInfo: () => {},
+      showWarning: () => {},
+      showError: (msg) => lockedErrors.push(msg),
+      isDirectory: () => true,
+    });
+    assert.equal(lockedResult.status, 'error');
+    if (lockedResult.status === 'error') {
+      assert.equal(lockedResult.reason, 'locked');
+    }
+    assert.match(lockedErrors[0], /locked/i);
+
+    const missingErrors: string[] = [];
+    const missingResult = await confirmAndDeleteWorktree({
+      worktree: makeWorktree(),
+      mainRepoRoot: '/tmp/repo',
+      confirm: async () => true,
+      refresh: async () => {},
+      showInfo: () => {},
+      showWarning: () => {},
+      showError: (msg) => missingErrors.push(msg),
+      isDirectory: (p) => p === path.resolve('/tmp/repo'),
+    });
+    assert.equal(missingResult.status, 'error');
+    if (missingResult.status === 'error') {
+      assert.equal(missingResult.reason, 'missing');
+    }
+    assert.match(missingErrors[0], /does not exist on disk/i);
+
+    assert.equal(
+      classifyWorktreeRemoveError({ stderr: 'fatal: cannot remove a locked working tree' }).kind,
+      'locked',
+    );
+    assert.equal(
+      classifyWorktreeRemoveError({ stderr: "fatal: '/x' is not a working tree" }).kind,
+      'missing',
+    );
+    assert.equal(
+      classifyWorktreeRemoveError({ stderr: "fatal: '/x' is a main working tree" }).kind,
+      'main',
+    );
+  });
+
+  it('deletes clean and dirty worktrees and blocks locked/main in a real git repository', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'keera-worktree-delete-'));
+    const repoDir = path.join(tmpRoot, 'repo');
+    const cleanWtDir = path.join(tmpRoot, 'wt-clean');
+    const dirtyWtDir = path.join(tmpRoot, 'wt-dirty');
+    const lockedWtDir = path.join(tmpRoot, 'wt-locked');
+
+    try {
+      fs.mkdirSync(repoDir, { recursive: true });
+      await defaultExecGit(['init', '-b', 'main'], repoDir);
+      await defaultExecGit(['config', 'user.email', 'test@keera.dev'], repoDir);
+      await defaultExecGit(['config', 'user.name', 'Keera Test'], repoDir);
+      fs.writeFileSync(path.join(repoDir, 'README.md'), 'hello\n', 'utf8');
+      await defaultExecGit(['add', 'README.md'], repoDir);
+      await defaultExecGit(['commit', '-m', 'init'], repoDir);
+
+      await defaultExecGit(['worktree', 'add', '-b', 'wt-clean', cleanWtDir], repoDir);
+      await defaultExecGit(['worktree', 'add', '-b', 'wt-dirty', dirtyWtDir], repoDir);
+      await defaultExecGit(['worktree', 'add', '-b', 'wt-locked', lockedWtDir], repoDir);
+      await defaultExecGit(['worktree', 'lock', lockedWtDir], repoDir);
+
+      fs.writeFileSync(path.join(dirtyWtDir, 'untracked.txt'), 'dirty\n', 'utf8');
+
+      const cleanCheck = await inspectWorktreeDirtyState(cleanWtDir);
+      assert.deepEqual(cleanCheck, { status: 'clean', changeCount: 0 });
+
+      const dirtyCheck = await inspectWorktreeDirtyState(dirtyWtDir);
+      assert.deepEqual(dirtyCheck, { status: 'dirty', changeCount: 1 });
+
+      let refreshes = 0;
+      const cleanDelete = await confirmAndDeleteWorktree({
+        worktree: makeWorktree({ path: cleanWtDir, branch: 'wt-clean', agent_name: null }),
+        mainRepoRoot: repoDir,
+        confirm: async (_msg, label) => {
+          assert.equal(label, 'Delete');
+          return true;
+        },
+        refresh: async () => {
+          refreshes += 1;
+        },
+        showInfo: () => {},
+        showWarning: () => {},
+        showError: (msg) => assert.fail(`unexpected error: ${msg}`),
+      });
+      assert.deepEqual(cleanDelete, { status: 'deleted', forced: false });
+      assert.equal(fs.existsSync(cleanWtDir), false);
+      assert.equal(refreshes, 1);
+
+      const dirtyRefusedWithoutForce = await removeGitWorktree(repoDir, dirtyWtDir, { force: false });
+      assert.equal(dirtyRefusedWithoutForce.ok, false);
+      if (!dirtyRefusedWithoutForce.ok) {
+        assert.equal(dirtyRefusedWithoutForce.kind, 'dirty');
+      }
+      assert.equal(fs.existsSync(dirtyWtDir), true);
+
+      const dirtyDelete = await confirmAndDeleteWorktree({
+        worktree: makeWorktree({ path: dirtyWtDir, branch: 'wt-dirty', agent_name: null }),
+        mainRepoRoot: repoDir,
+        confirm: async (msg, label) => {
+          assert.equal(label, 'Force Delete');
+          assert.match(msg, /1 uncommitted change/i);
+          return true;
+        },
+        refresh: async () => {
+          refreshes += 1;
+        },
+        showInfo: () => {},
+        showWarning: () => {},
+        showError: (msg) => assert.fail(`unexpected error: ${msg}`),
+      });
+      assert.deepEqual(dirtyDelete, { status: 'deleted', forced: true });
+      assert.equal(fs.existsSync(dirtyWtDir), false);
+      assert.equal(refreshes, 2);
+
+      const lockedErrors: string[] = [];
+      const lockedDelete = await confirmAndDeleteWorktree({
+        worktree: makeWorktree({ path: lockedWtDir, branch: 'wt-locked', locked: false, agent_name: null }),
+        mainRepoRoot: repoDir,
+        confirm: async () => true,
+        refresh: async () => {},
+        showInfo: () => {},
+        showWarning: () => {},
+        showError: (msg) => lockedErrors.push(msg),
+      });
+      assert.equal(lockedDelete.status, 'error');
+      if (lockedDelete.status === 'error') {
+        assert.equal(lockedDelete.reason, 'locked');
+      }
+      assert.equal(fs.existsSync(lockedWtDir), true);
+      assert.match(lockedErrors[0], /locked/i);
+
+      await defaultExecGit(['worktree', 'unlock', lockedWtDir], repoDir);
+      await defaultExecGit(['worktree', 'remove', '--force', lockedWtDir], repoDir);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('registers keera.deleteWorktree command and menus only for non-main worktrees in package.json', () => {
+    const manifestPath = path.resolve(process.cwd(), 'package.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+      contributes: {
+        commands: Array<{ command: string; title: string; category?: string; icon?: string }>;
+        menus: {
+          'view/item/context': Array<{ command: string; when: string; group: string }>;
+        };
+      };
+    };
+
+    const deleteCmd = manifest.contributes.commands.find(
+      (cmd) => cmd.command === DELETE_WORKTREE_COMMAND,
+    );
+    assert.ok(deleteCmd, 'package.json must declare keera.deleteWorktree');
+    assert.equal(deleteCmd.title, 'Delete Worktree');
+    assert.equal(deleteCmd.category, 'Keera');
+    assert.equal(deleteCmd.icon, '$(trash)');
+
+    const itemMenus = manifest.contributes.menus['view/item/context'];
+    const deleteMenus = itemMenus.filter((entry) => entry.command === DELETE_WORKTREE_COMMAND);
+    assert.ok(
+      deleteMenus.some(
+        (entry) =>
+          entry.group.startsWith('inline') &&
+          entry.when.includes('keera.worktreesView') &&
+          entry.when.includes(`viewItem == ${WORKTREE_CONTEXT_VALUE}`) &&
+          !entry.when.includes(MAIN_WORKTREE_CONTEXT_VALUE),
+      ),
+      'inline delete worktree button must be shown only on non-main worktrees',
+    );
+    assert.ok(
+      deleteMenus.some(
+        (entry) =>
+          entry.group.startsWith('1_manage') &&
+          entry.when.includes('keera.worktreesView') &&
+          entry.when.includes(`viewItem == ${WORKTREE_CONTEXT_VALUE}`) &&
+          !entry.when.includes(MAIN_WORKTREE_CONTEXT_VALUE),
+      ),
+      'context menu delete worktree action must be shown only on non-main worktrees',
+    );
+
+    const openMenu = itemMenus.find((entry) => entry.command === 'keera.openWorktree');
+    assert.ok(openMenu, 'package.json must retain keera.openWorktree menu');
+    assert.ok(
+      openMenu.when.includes(WORKTREE_CONTEXT_VALUE) &&
+        openMenu.when.includes(MAIN_WORKTREE_CONTEXT_VALUE),
+      'open worktree must remain available on both main and secondary worktrees',
+    );
+  });
+});
+
 
