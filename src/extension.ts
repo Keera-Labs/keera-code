@@ -66,6 +66,12 @@ import { EngineeringManagerTreeProvider } from './views/engineeringManagerView';
 import { InboxTreeProvider, QuestionNode } from './views/inboxView';
 import { TaskNode, TasksTreeProvider } from './views/tasksView';
 import { WorktreeNode, WorktreesTreeProvider } from './views/worktreesView';
+import {
+  confirmAndDeleteWorktree,
+  DELETE_WORKTREE_COMMAND,
+  formatWorktreeDisplayName,
+  resolveMainRepoRoot,
+} from './worktreeActions';
 
 const AGENT_TYPE_OPTIONS: Array<{ label: string; value: AgentType; description: string }> = [
   { label: 'Software Engineer', value: 'software_engineer', description: 'Coding, bug fixes, implementation' },
@@ -917,6 +923,59 @@ export function activate(context: vscode.ExtensionContext): void {
         return;
       }
       await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(resolved), true);
+    }),
+
+    vscode.commands.registerCommand(DELETE_WORKTREE_COMMAND, async (node?: WorktreeNode) => {
+      let target = node?.worktree;
+      if (!target) {
+        const removable = state.worktrees.filter((wt) => !wt.is_main);
+        if (removable.length === 0) {
+          vscode.window.showInformationMessage('No removable worktrees available for the active project.');
+          return;
+        }
+        const picked = await vscode.window.showQuickPick(
+          removable.map((worktree) => ({
+            label: formatWorktreeDisplayName(worktree),
+            description: worktree.branch ?? (worktree.detached ? 'detached' : ''),
+            detail: worktree.path,
+            worktree,
+          })),
+          { placeHolder: 'Select a worktree to delete' },
+        );
+        target = picked?.worktree;
+      }
+      if (!target) {
+        return;
+      }
+
+      const activeProject = state.getActiveProject();
+      const mainRepoRoot = resolveMainRepoRoot(state.worktrees, activeProject?.path);
+
+      await confirmAndDeleteWorktree({
+        worktree: target,
+        mainRepoRoot,
+        confirm: async (message, confirmLabel) => {
+          const answer = await vscode.window.showWarningMessage(
+            message,
+            { modal: true },
+            confirmLabel,
+          );
+          return answer === confirmLabel;
+        },
+        refresh: async () => {
+          state.removeWorktreeFromCache(activeProject?.id ?? null, target.path);
+          await state.refresh();
+        },
+        showInfo: (message) => {
+          vscode.window.showInformationMessage(message);
+        },
+        showWarning: (message) => {
+          vscode.window.showWarningMessage(message);
+        },
+        showError: (message) => {
+          vscode.window.showErrorMessage(message);
+        },
+      });
     }),
 
     vscode.commands.registerCommand('keera.openInBrowser', async () => {

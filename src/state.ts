@@ -104,6 +104,19 @@ export class KeeraState implements vscode.Disposable {
     }
   }
 
+  public removeWorktreeFromCache(projectId: number | null, worktreePath: string): void {
+    const targetPath = normalizeFsPath(worktreePath);
+    const keep = (worktree: KeeraWorktree) => normalizeFsPath(worktree.path) !== targetPath;
+    if (projectId !== null) {
+      const cached = this.worktreesByProject.get(projectId);
+      if (cached) {
+        this.worktreesByProject.set(projectId, cached.filter(keep));
+      }
+    }
+    this.worktrees = this.worktrees.filter(keep);
+    this.didChangeEmitter.fire();
+  }
+
   public async setActiveProject(projectId: number | null): Promise<void> {
     this.activeProjectId = projectId;
     await this.refreshActiveProjectDetails();
